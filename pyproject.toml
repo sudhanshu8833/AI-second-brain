@@ -1,0 +1,48 @@
+[project]
+name = "second-brain"
+version = "0.1.0"
+description = "A personal second brain the captain talks to over Telegram: a smart menu, not an autopilot."
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "python-telegram-bot[job-queue]==22.8",
+    "anthropic==2.7.0",
+    "pydantic>=2.14,<3",
+    "apscheduler==3.11.3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.2",
+    "pytest-asyncio>=1.4",
+    "mypy>=2.4",
+    "ruff>=0.17",
+]
+
+[project.scripts]
+second-brain = "second_brain.__main__:main"
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+include = ["second_brain*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "PL", "N"]
+ignore = ["PLR0911", "PLR0912", "PLR0913", "PLR0917", "PLR2004", "RUF001"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy"]
+files = ["second_brain", "tests"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

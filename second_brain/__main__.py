@@ -1,0 +1,55 @@
+"""Entry point: `python -m second_brain` runs the bot in long-polling mode."""
+
+from __future__ import annotations
+
+import logging
+import os
+import sys
+from pathlib import Path
+
+from anthropic import AsyncAnthropic
+from telegram import Update
+from telegram.ext import Application
+
+from second_brain.bot.claude import ClaudeParser
+from second_brain.bot.dispatch import Dispatcher
+from second_brain.bot.handlers import register
+from second_brain.config import ConfigError, load_config
+from second_brain.jobs import register_jobs
+from second_brain.store.db import connect, migrate
+from second_brain.store.repo import Store
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s"
+    )
+    # httpx logs every request URL at INFO, and Telegram URLs carry the bot token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    try:
+        config = load_config()
+    except ConfigError as exc:
+        print(f"second-brain: {exc}", file=sys.stderr)
+        sys.exit(2)
+
+    conn = connect(config.db_path)
+    version = migrate(conn)
+    logging.getLogger(__name__).info("database %s at schema %d", config.db_path, version)
+    store = Store(conn, config.tz)
+
+    record = os.environ.get("SB_RECORD_FIXTURES")
+    parser = ClaudeParser(
+        AsyncAnthropic(api_key=config.anthropic_api_key),
+        config.model,
+        record_path=Path(record) if record else None,
+    )
+    dispatcher = Dispatcher(store, parser)
+
+    app = Application.builder().token(config.telegram_bot_token).build()
+    register(app, dispatcher, config.allowed_chat_id)
+    register_jobs(app)
+    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
+
+
+if __name__ == "__main__":
+    main()
