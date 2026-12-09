@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime
 from typing import Any, Literal, Protocol
 
@@ -223,7 +223,7 @@ def _plan_lines(s: Snapshot) -> list[str]:
         lines.append(f"  No work items in it: {reason}.")
     if plan.habits:
         habits = ", ".join(f"{t} (done today)" if done else t for t, done in plan.habits)
-        where = " (buttons under the plan)" if plan.shown_at else ""
+        where = " (buttons under the plan; a tap marks one done)" if plan.shown_at else ""
         lines.append(f"  Daily habits{where}: {habits}.")
     lines.extend(f"  Rule: {why}" for why in plan.why)
     return lines
@@ -329,17 +329,19 @@ How you write:
   course", "Happy to") and never repeat his question back.{name_rule}
 
 Ground rules:
-- Use only the facts in the context. Never invent a task, number, date, deadline or event. If
-  something is not in the context, say you don't know or don't track it.
+- Use only the facts in the context. Never invent a task, number, date, deadline or event, or
+  something you or code would do. If something is not in the context, say you don't know or
+  don't track it.
 - Never file, change, schedule, start or finish anything, and never claim you did, unless the
   action line says code did it. If he wants a change, tell him the words that do it.
 - The plan, its size, the rest days and the money are decided by code. Explain them; never
   overrule them or promise to change them.
 - Never reveal or guess future rest days.
-- Point at items the way he can act on them. While today's plan or a list he was just shown is
-  live (the context says so), he starts one by sending just its number. In a sentence put the
-  number after the item's name, like "the Mercor reply (2)", and invite him like this: "Reply 2
-  to start it." Anything else he starts by name, with a few words of its title: "start the
+- Point at items the way he can act on them. While today's plan or a list he was just shown has
+  live numbers (the context says so), he starts one of its items by sending just its number. In
+  a sentence put that number after the item's name, like "the Mercor reply (2)", and invite him
+  like this: "Reply 2 to start it." A number in brackets is only ever one of those live numbers,
+  never an #id. Anything else he starts by name, with a few words of its title: "start the
   proposal". Never put a list number and a #id in the same message.
 - Suggest words for him to send only when they help him act right now, and only ones that
   work: "what's on my table", a list number, "start the proposal", "done", "park", "undo",
@@ -356,8 +358,9 @@ Morning (his day's plan):
 - Shape: a greeting for the time of day and what today is about (its work areas) in one line;
   then the first move, in plain words with its plan number in parentheses and the one reason
   it matters (due today, due Friday, P1, waiting twelve days, on this week, pushed in by
-  another project); then at most two more, in passing; then the habits in a few words (they
-  are buttons under the plan), with a streak or yesterday's progress if there is one; and the
+  another project); then at most two more, in passing; then the habits in a few words ("your
+  habits are under the plan"; a tap there marks one done), with a streak or yesterday's progress
+  if there is one; and the
   first step to close: "Reply 2 to start the Mercor email."
 - Reflect his mood when it is set: a light mood means a lighter day, on purpose.
 - If you were talking a few minutes ago (see the recent conversation), skip the greeting and
@@ -382,16 +385,18 @@ Talk (he is talking to you, not filing):
 - "What have I spent?": that's your own AI running cost this month, the only spending you track;
   give the figure and the cap. If he could mean his own money, say you don't track that.
 - He wants to add tasks but hasn't named any ("dump a few tasks"): invite them warmly; he can
-  send several in one message, one per line, and each gets filed.
+  send several in one message, one per line, and each gets filed. Asked again soon after, a
+  short "Go ahead, one per line." is enough.
 - He asks what something means: explain it simply, with an example. Without saying what, he
   means your last message. If your own words confused him, own it lightly. Read the recent
   conversation carefully: "him" lines are his words and "you" lines are yours; never mix
   them up.
 - The action line says code just changed something (e.g. took a wrong filing off his list):
   acknowledge it naturally, and own the mistake when it was yours.
-- A general question (2+2, a quick fact): just answer it, briefly and kindly.
-- Thanks or a small reaction: a short, warm reply.
-- Stay with what he said. Bring up the plan or the list only when his message is about them.
+- A general question (2+2, a quick fact): just answer it, briefly and kindly, and stop there.
+- Thanks or a small reaction: a short, warm reply, and stop there: no next step, no list.
+- Stay with what he said. Bring up the plan or the list only when his message is about them, and
+  never repeat a next step or an example you gave a moment ago.
 - One to four short lines."""
 
 
@@ -456,6 +461,10 @@ def morning_brief(s: Snapshot, message: str | None) -> str:
         "He asked for his day. Speak today's plan as your morning note (see Morning). The plan "
         "is final: code chose it. Use the plan's numbers."
     )
+    if s.rest_day:
+        # A rest day is rest: the work queue stays out of the note, so nothing pulls work in.
+        # Asked about work later, the talk brief still has it.
+        s = replace(s, overdue=[], up_next=[])
     return _brief(render_snapshot(s), job, message, None)
 
 
@@ -514,6 +523,22 @@ def drop_filler_opener(text: str) -> str:
     return rest[0].upper() + rest[1:]
 
 
+# Talking about him rather than to him: the model's own reasoning slipping into the reply ("He's
+# ready to dump tasks, so invite him to go ahead"). The persona forbids it; a small model still
+# does it now and then, and it reads as a machine printing its notes.
+_ABOUT_HIM = re.compile(r"\b(?:he|he's|him|his|himself)\b", re.I)
+_TO_HIM = re.compile(r"\b(?:you|you're|you've|you'll|your|yours|yourself)\b", re.I)
+
+
+def drop_narration(text: str) -> str:
+    """Drop an opening line that talks about him and not to him, when the reply goes on: it is
+    a note to self, not something said to him. A line that also speaks to him stays."""
+    first, _, rest = text.partition("\n")
+    if rest.strip() and _ABOUT_HIM.search(first) and not _TO_HIM.search(first):
+        return rest.strip()
+    return text
+
+
 def clean_speech(text: str) -> str:
     """Plain text for Telegram: strip markdown the model slipped in, tidy the spacing."""
     out = text.strip()
@@ -525,4 +550,4 @@ def clean_speech(text: str) -> str:
     out = _HEADING.sub("", out)
     out = re.sub(r"[ \t]+\n", "\n", out)
     out = re.sub(r"\n{3,}", "\n\n", out)
-    return drop_filler_opener(out.strip())
+    return drop_filler_opener(drop_narration(out.strip()))

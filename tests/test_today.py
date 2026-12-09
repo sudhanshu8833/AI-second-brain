@@ -53,6 +53,22 @@ async def test_a_day_with_only_a_lifestyle_pick_says_no_work_fits(
     assert not any("Nothing on your list fits" in line for line in lines)
 
 
+async def test_an_empty_list_reads_as_empty_in_the_plan(day_bot: Dispatcher, store: Store) -> None:
+    store.save_rest_days("2026-11", [date(2026, 11, 20)], NOW)  # not today
+    lines = (await ask(day_bot, "what's on my table")).text.splitlines()
+    assert "Your list is empty. Send me what's on your mind, one per line." in lines
+    assert lines[-1] == "Tap a habit when it is done."  # no "shows everything" of nothing
+
+
+async def test_a_list_where_nothing_fits_today_says_so(day_bot: Dispatcher, store: Store) -> None:
+    add(store, "Write the pooling spec", "hft-cpp", energy="deep")
+    store.log_mood("admin", None, "admin stuff only today", NOW)  # a deep task doesn't fit
+    store.save_rest_days("2026-11", [date(2026, 11, 20)], NOW)
+    lines = (await ask(day_bot, "what's on my table")).text.splitlines()
+    assert "Nothing on your list fits today. Send me what's on your mind, one per line." in lines
+    assert lines[-1].endswith('"what\'s on my table" shows everything.')
+
+
 async def test_a_task_with_no_area_is_named_in_the_work_heading(
     day_bot: Dispatcher, store: Store
 ) -> None:
