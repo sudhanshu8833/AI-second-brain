@@ -10,7 +10,7 @@ import re
 from typing import Literal
 
 from second_brain.core.markers import extract_markers
-from second_brain.core.parse import Intent, ItemRef, ParsedMessage
+from second_brain.core.parse import Intent, ItemRef, ParsedMessage, TaskSpec
 
 _VERBS: dict[str, Intent] = {
     "done": "close",
@@ -47,7 +47,11 @@ def fallback_parse(text: str) -> ParsedMessage:
     markers = extract_markers(stripped)
     return ParsedMessage(
         intent="dump",
-        title=markers.clean_text or stripped,
-        project_slug=markers.project_slug or "inbox",
-        confidence=1.0,
+        tasks=[
+            TaskSpec(
+                title=markers.clean_text or stripped,
+                project_slug=markers.project_slug or "inbox",
+                confidence=1.0,
+            )
+        ],
     )

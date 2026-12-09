@@ -2,6 +2,11 @@
 
 This is where "never auto-execute" holds: only a captain message or a captain tap reaches a
 mutation, and each one changes only what that message or tap asked for.
+
+Code acts first; then the brain, when there is one, puts the result into words. The day's plan
+is voiced, talk is answered instead of filed, a correction takes a wrong filing back, and a
+low day goes to the easing coach. Without the brain, or whenever the voice cannot speak, every
+reply is the plain Phase 1 text.
 """
 
 from __future__ import annotations
@@ -9,34 +14,44 @@ from __future__ import annotations
 import logging
 import random
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from second_brain.bot.brain import Brain
 from second_brain.bot.budget import BudgetExhaustedError
 from second_brain.bot.claude import PARSE_FAILURES
+from second_brain.bot.context import items_line, recent_lines
+from second_brain.core.coaches import Coach, coach_for
 from second_brain.core.fallback import fallback_parse
-from second_brain.core.markers import extract_markers
+from second_brain.core.markers import Markers, extract_markers
 from second_brain.core.model import (
     CONFIDENCE_THRESHOLD,
     DEFAULT_ENERGY,
     DEFAULT_ESTIMATE,
     DEFAULT_PRIORITY,
     ENERGIES,
+    ENERGY_SYNONYMS,
     ESTIMATE_BUCKETS,
+    MOOD_ALLOWS,
     MOOD_TTL_HOURS,
     SLICE_TTL_MINUTES,
     Energy,
     Item,
+    Project,
+    round_estimate,
 )
-from second_brain.core.morning import plan_day
+from second_brain.core.morning import DayPlan, plan_day
 from second_brain.core.parse import (
+    MAX_TASKS,
+    EditPair,
     ItemRef,
     ParseContext,
     ParsedMessage,
     Parser,
     SliceLine,
+    TaskSpec,
     build_system_prompt,
     build_user_turn,
 )
@@ -45,9 +60,16 @@ from second_brain.core.render import (
     CHITCHAT_TEXT,
     HELP_TEXT,
     NOT_YET_TEXT,
+    PLAIN_BUDGET_NOTE,
+    TALK_BUDGET_TEXT,
+    TALK_DOWN_TEXT,
     Button,
+    Filed,
+    NumberedSlice,
     Reply,
     filed_buttons,
+    filed_many_buttons,
+    filed_many_text,
     filed_text,
     fmt_minutes,
     habit_buttons,
@@ -55,6 +77,7 @@ from second_brain.core.render import (
     render_day,
     render_slice,
     surfaced_ids,
+    voiced_reply,
 )
 from second_brain.core.timeutil import iso_week, local_date, long_day, next_monday, to_db
 from second_brain.store.repo import Store
@@ -63,8 +86,39 @@ log = logging.getLogger(__name__)
 
 _DIGITS = re.compile(r"^\s*#?(\d{1,6})\s*$")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
+# "2h", "1.5 hours", "1h30", "1h 30m", "1 hr 30 min", "45 min", or a bare "45" (minutes).
+_DURATION = re.compile(
+    r"(?P<h>\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)(?![a-z])"
+    r"(?:\s*(?P<hm>\d+)\s*(?:minutes?|mins?|m)?(?![a-z]))?"
+    r"|(?P<m>\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)?(?![a-z])",
+    re.I,
+)
 MAX_PROJECT_BUTTONS = 3
 BUDGET_NOTE = "(This month's AI budget is used up, so I read that without AI.)"
+# The parser sees the last few messages of the conversation, so it can tell a reply to the
+# bot ("what does it mean?") from a new task.
+PARSE_RECENT_MINUTES = 30
+PARSE_RECENT_LIMIT = 4
+# "That's not a task" looks back this far for his latest filing, and takes it back unnamed
+# only when it is this recent; an older one goes back by name.
+RETRACT_HOURS = 24
+RETRACT_MINUTES = 30
+# Statuses an item is still on his list in.
+OPEN = ("table", "doing")
+# Words he points with that are not part of an item's title: "the dentist one", "that thing".
+_FILLER_WORDS = frozenset(
+    {"the", "one", "ones", "thing", "task", "item", "that", "this", "for", "and", "about"}
+    | {"with", "from", "his", "her", "our", "your", "todo", "stuff"}
+)
+# "Make that P1" with nothing in progress means the item filed this recently.
+THAT_MINUTES = 30
+# Intents that a low day turns into the easing coach: him talking, not acting on an item.
+EASE_INTENTS = frozenset({"talk", "mood", "ask", "help"})
+# Said when the coach cannot speak (the month's budget is spent or the API failed).
+GENTLE_TEXT = (
+    "That sounds like a heavy start. Let's go slowly today: water, some daylight, and the "
+    "daily basics. One small thing below if you feel up to it, and nothing else has to happen."
+)
 
 
 @dataclass
@@ -78,17 +132,48 @@ class ChatState:
     slice_offset: int = 0
     slice_is_plan: bool = False
     current_item_id: int | None = None
+    # The coach keeps the conversation until this time; each of its turns moves it on.
+    coach: Coach | None = None
+    coach_until: datetime | None = None
 
     def live_slice(self, now: datetime) -> list[int]:
         if self.slice_at is None or now - self.slice_at > timedelta(minutes=SLICE_TTL_MINUTES):
             return []
         return self.slice_items
 
+    def coaching(self, now: datetime) -> Coach | None:
+        if self.coach is None or self.coach_until is None or now > self.coach_until:
+            return None
+        return self.coach
+
 
 @dataclass(frozen=True)
 class Resolved:
     items: list[Item]
     problem: Reply | None = None
+
+
+@dataclass(frozen=True)
+class NothingToTake:
+    """A "that's not a task" with nothing to take back: the plain reply, and the voice's cue."""
+
+    plain: Reply
+    action: str
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where and how one task is filed, markers applied."""
+
+    project: Project
+    sure: bool
+    note: str | None
+    title: str
+    energy: Energy
+    estimate: int
+    priority: int
+    deadline: date | None
+    confidence: float
 
 
 def priority_from_deadline(deadline: date | None, today: date) -> int:
@@ -108,6 +193,51 @@ def _slugify(text: str) -> str:
     return slug[:40].strip("-") or "dream"
 
 
+def _energy_word(value: str) -> Energy | None:
+    word = value.strip().lower().lstrip("@")
+    for tag in ENERGIES:
+        if word == tag or word in ENERGY_SYNONYMS[tag]:
+            return tag
+    return None
+
+
+def _minutes(value: str) -> int | None:
+    match = _DURATION.search(value)
+    if match is None:
+        return None
+    if match.group("h") is not None:
+        minutes = round(float(match.group("h")) * 60 + int(match.group("hm") or 0))
+    else:
+        minutes = round(float(match.group("m")))
+    return minutes if minutes > 0 else None
+
+
+def _title_words(text: str) -> set[str]:
+    return {
+        w for w in re.findall(r"[a-z0-9]+", text.lower()) if len(w) > 2 and w not in _FILLER_WORDS
+    }
+
+
+def _markers_by_task(tasks: Sequence[TaskSpec], lines: Sequence[str]) -> list[Markers]:
+    """The markers each task was written with: those on the line its title came from.
+
+    One line holding several tasks ("call raj and email priya #agency !p1") gives them all its
+    markers. With several lines, a task takes the markers of the one line its title words
+    overlap most; when no line clearly wins it takes none, rather than a neighbour's.
+    """
+    marked = [extract_markers(line) for line in lines]
+    if len(marked) == 1:
+        return [marked[0]] * len(tasks)
+    out: list[Markers] = []
+    for task in tasks:
+        words = _title_words(task.title)
+        scores = [len(words & _title_words(m.clean_text)) for m in marked]
+        best = max(scores, default=0)
+        clear = best > 0 and scores.count(best) == 1
+        out.append(marked[scores.index(best)] if clear else Markers())
+    return out
+
+
 class Dispatcher:
     def __init__(
         self,
@@ -115,11 +245,13 @@ class Dispatcher:
         parser: Parser,
         clock: Callable[[], datetime] | None = None,
         rng: random.Random | None = None,
+        brain: Brain | None = None,
     ) -> None:
         self.store = store
         self.parser = parser
         self.clock = clock or (lambda: datetime.now(store.tz))
         self.rng = rng or random.SystemRandom()
+        self.brain = brain
         self.state = ChatState()
 
     # -- entry points -------------------------------------------------------------------
@@ -138,7 +270,7 @@ class Dispatcher:
             op = self.store.record_message(
                 "in", text, now, telegram_message_id, parsed_intent=shortcut.model_dump(mode="json")
             )
-            return self.dispatch(shortcut, text, now, op)
+            return await self.dispatch(shortcut, text, now, op)
 
         ctx = self._parse_context(now)
         system = build_system_prompt(
@@ -156,7 +288,8 @@ class Dispatcher:
                 telegram_message_id,
                 parsed_intent={**parsed.model_dump(mode="json"), "fallback": "budget"},
             )
-            replies = self.dispatch(parsed, text, now, op)
+            # No Claude at all from here: the Phase 1 reply, exactly, plus the note.
+            replies = await self.dispatch(parsed, text, now, op, voiced=False)
             first = replies[0]
             return [Reply(f"{first.text}\n{BUDGET_NOTE}", first.buttons), *replies[1:]]
         except PARSE_FAILURES as exc:
@@ -173,9 +306,9 @@ class Dispatcher:
             parsed_intent=result.parsed.model_dump(mode="json"),
             model_usage=result.usage,
         )
-        return self.dispatch(result.parsed, text, now, op)
+        return await self.dispatch(result.parsed, text, now, op)
 
-    def handle_tap(self, data: str, telegram_message_id: int | None = None) -> list[Reply]:
+    async def handle_tap(self, data: str, telegram_message_id: int | None = None) -> list[Reply]:
         now = self.clock()
         op = self.store.record_message("in", f"tap:{data}", now, telegram_message_id)
         parts = data.split(":")
@@ -186,7 +319,7 @@ class Dispatcher:
             log.warning("bad callback data %r", data)
             return [Reply("That button is out of date.")]
 
-    def command(
+    async def command(
         self, name: str, args_text: str, telegram_message_id: int | None = None
     ) -> list[Reply]:
         """Slash commands: /help (and /start), /mood, /projects, /today."""
@@ -197,7 +330,8 @@ class Dispatcher:
         if name == "mood":
             return self.mood_menu()
         if name == "today":
-            return self.today(now, op)
+            self._end_coaching()
+            return await self.today(now, op, self.brain)
         if name == "projects":
             return self.projects_command(args_text)
         return self.help()
@@ -265,15 +399,27 @@ class Dispatcher:
 
     # -- dispatch -----------------------------------------------------------------------
 
-    def dispatch(self, parsed: ParsedMessage, text: str, now: datetime, op: int) -> list[Reply]:
+    async def dispatch(
+        self, parsed: ParsedMessage, text: str, now: datetime, op: int, *, voiced: bool = True
+    ) -> list[Reply]:
+        """Act on one parsed message. `voiced=False` keeps Claude out entirely (budget spent)."""
+        brain = self.brain if voiced else None
         intent = parsed.intent
+        if brain is not None and parsed.struggle is not None and intent in EASE_INTENTS:
+            return await self._ease(parsed, text, now, op, brain)
         if intent == "dump":
-            return self._dump(parsed, text, now, op)
+            replies = self._dump(parsed, text, now, op)
+            if brain is not None and parsed.struggle is not None:
+                filed = "Code just filed what he sent; the receipt is above your reply."
+                replies += await self._ease(parsed, text, now, op, brain, action=filed)
+            return replies
         if intent == "ask":
-            return self._ask(parsed, text, now, op)
+            return await self._ask(parsed, text, now, op, brain)
         if intent == "start":
+            self._end_coaching()
             return self._with_items(parsed.item_refs, "start", now, op, self._start)
         if intent == "close":
+            self._end_coaching()
             return self._with_items(parsed.item_refs, "done", now, op, self._close)
         if intent == "park":
             return self._with_items(parsed.item_refs, "park", now, op, self._park)
@@ -288,14 +434,18 @@ class Dispatcher:
                 lambda item, now, op: self._defer(item, parsed.defer_to, now, op),
             )
         if intent == "mood":
-            return self._mood(parsed, text, now)
+            return await self._mood(parsed, text, now, op, brain)
         if intent == "undo":
             return self._undo(now, op)
+        if intent == "retract":
+            return await self._retract(parsed, text, now, op, brain)
+        if intent == "edit":
+            return self._edit(parsed.item_refs, parsed.edits, now, op)
         if intent == "help":
             return self.help()
         if intent in NOT_YET_TEXT:
             return [Reply(NOT_YET_TEXT[intent])]
-        return [Reply(CHITCHAT_TEXT)]
+        return await self._talk(text, now, op, brain)
 
     def _shortcut(self, text: str, now: datetime) -> ParsedMessage | None:
         """A bare number right after a list picks from it, with no model call."""
@@ -318,70 +468,44 @@ class Dispatcher:
         if cur_item is not None:
             current = SliceLine(0, cur_item.id, cur_item.title)
         return ParseContext(
-            now=now, mood=self.store.current_mood(now), last_slice=lines, current_item=current
+            now=now,
+            mood=self.store.current_mood(now),
+            last_slice=lines,
+            current_item=current,
+            recent=recent_lines(
+                self.store, now - timedelta(minutes=PARSE_RECENT_MINUTES), PARSE_RECENT_LIMIT
+            ),
         )
 
     # -- dump ---------------------------------------------------------------------------
 
     def _dump(self, parsed: ParsedMessage, text: str, now: datetime, op: int) -> list[Reply]:
+        """One task files exactly as in Phase 1; several file together under one Undo."""
+        tasks = parsed.tasks or [TaskSpec(title=text.strip())]
+        if len(tasks) == 1:
+            return [self._file_one(tasks[0], text, now, op)]
+        return [self._file_many(tasks, text, now, op)]
+
+    def _file_one(self, task: TaskSpec, text: str, now: datetime, op: int) -> Reply:
         markers = extract_markers(text)
         today = local_date(now, self.store.tz)
 
-        if parsed.bucket_slug and not parsed.project_slug and not markers.project_slug:
-            slug = _slugify(parsed.bucket_slug)
-            kind = parsed.bucket_kind or "dream"
-            title = parsed.title or markers.clean_text
+        if task.bucket_slug and not task.project_slug and not markers.project_slug:
+            slug = _slugify(task.bucket_slug)
+            kind = task.bucket_kind or "dream"
             if self.store.bucket_exists(slug):
-                return [Reply(f'"{slug}" is already a bucket. Nothing new filed.')]
-            self.store.create_bucket(slug, title, kind, now)
-            return [
-                Reply(
-                    f'That reads like a {kind}, not a task. Filed as bucket "{slug}" '
-                    f"({kind}). Dump a first step whenever you like."
-                )
-            ]
+                return Reply(f'"{slug}" is already a bucket. Nothing new filed.')
+            self.store.create_bucket(slug, task.title or markers.clean_text, kind, now)
+            return Reply(
+                f'That reads like a {kind}, not a task. Filed as bucket "{slug}" ({kind}). '
+                "Send me a first step whenever you like."
+            )
 
-        note: str | None = None
-        project = None
-        sure = parsed.confidence >= CONFIDENCE_THRESHOLD
-        if markers.project_slug:
-            project = self.store.project_by_slug(markers.project_slug)
-            if project is None or project.status != "active":
-                note = f"No active project #{markers.project_slug}; /projects adds one."
-            else:
-                sure = True
-        if project is None and parsed.project_slug:
-            candidate = self.store.project_by_slug(parsed.project_slug)
-            if candidate is not None and candidate.status == "active":
-                project = candidate
-        if project is None:
-            project = self.store.project_by_slug("inbox")
-            assert project is not None, "the inbox system project is seeded by migration 001"
-
-        energy: Energy = markers.energy or parsed.energy or DEFAULT_ENERGY
-        estimate = markers.estimate_min or parsed.estimate_min or DEFAULT_ESTIMATE
-        deadline = parsed.soft_deadline
-        priority = markers.priority or parsed.priority or priority_from_deadline(deadline, today)
-        title = (parsed.title or markers.clean_text or text).strip()
-        confidence = max(0.0, min(1.0, parsed.confidence))
-
-        item_id = self.store.create_item(
-            title=title,
-            project_id=project.id,
-            priority=priority,
-            estimate_min=estimate,
-            energy=energy,
-            soft_deadline=deadline,
-            tag_confidence=confidence,
-            source_message_id=op,
-            now=now,
-            op=op,
-        )
-        item = self.store.get_item(item_id)
-        assert item is not None
+        place = self._place(task, markers, text, today)
+        item = self._create(place, now, op)
         choices: list[tuple[int, str]] = []
-        if not sure:
-            for slug in [project.slug, *parsed.alternative_project_slugs, "inbox"]:
+        if not place.sure:
+            for slug in [place.project.slug, *task.alternative_project_slugs, "inbox"]:
                 candidate = self.store.project_by_slug(slug)
                 if (
                     candidate is not None
@@ -392,16 +516,88 @@ class Dispatcher:
             choices = choices[:MAX_PROJECT_BUTTONS]
             if len(choices) < 2:
                 choices = []
-        return [
-            Reply(
-                filed_text(item, low_confidence=bool(choices), note=note),
-                filed_buttons(item_id, op, choices),
-            )
-        ]
+        return Reply(
+            filed_text(item, low_confidence=bool(choices), note=place.note),
+            filed_buttons(item.id, op, choices),
+        )
 
-    # -- ask ----------------------------------------------------------------------------
+    def _file_many(self, tasks: list[TaskSpec], text: str, now: datetime, op: int) -> Reply:
+        """Several tasks from one message, each with the markers of the line it came from."""
+        today = local_date(now, self.store.tz)
+        lines = [ln for ln in text.splitlines() if ln.strip()]
+        filed: list[Filed] = []
+        for task, markers in zip(tasks, _markers_by_task(tasks, lines), strict=True):
+            if task.bucket_slug and not task.project_slug and not markers.project_slug:
+                slug = _slugify(task.bucket_slug)
+                if self.store.bucket_exists(slug):
+                    filed.append(Filed(bucket=slug, note="(already a bucket, nothing new)"))
+                else:
+                    kind = task.bucket_kind or "dream"
+                    self.store.create_bucket(slug, task.title, kind, now)
+                    filed.append(Filed(bucket=slug))
+                continue
+            place = self._place(task, markers, task.title, today)
+            item = self._create(place, now, op)
+            filed.append(Filed(item=item, guessed=not place.sure, note=place.note))
+        receipt = filed_many_text(filed)
+        if len(tasks) >= MAX_TASKS:
+            receipt += f"\n{MAX_TASKS} is the most I file from one message: send any others again."
+        return Reply(receipt, filed_many_buttons(filed, op))
 
-    def _ask(self, parsed: ParsedMessage, text: str, now: datetime, op: int) -> list[Reply]:
+    def _place(self, task: TaskSpec, markers: Markers, text: str, today: date) -> Placement:
+        """Where a task goes and its fields: explicit markers win, then the parse, then defaults."""
+        note: str | None = None
+        project: Project | None = None
+        sure = task.confidence >= CONFIDENCE_THRESHOLD
+        if markers.project_slug:
+            marked = self.store.project_by_slug(markers.project_slug)
+            if marked is None or marked.status != "active":
+                note = f"No active project #{markers.project_slug}; /projects adds one."
+            else:
+                project, sure = marked, True
+        if project is None and task.project_slug:
+            candidate = self.store.project_by_slug(task.project_slug)
+            if candidate is not None and candidate.status == "active":
+                project = candidate
+        if project is None:
+            project = self.store.project_by_slug("inbox")
+            assert project is not None, "the inbox system project is seeded by migration 001"
+        deadline = task.soft_deadline
+        return Placement(
+            project=project,
+            sure=sure,
+            note=note,
+            title=(task.title or markers.clean_text or text).strip(),
+            energy=markers.energy or task.energy or DEFAULT_ENERGY,
+            estimate=markers.estimate_min or task.estimate_min or DEFAULT_ESTIMATE,
+            priority=markers.priority or task.priority or priority_from_deadline(deadline, today),
+            deadline=deadline,
+            confidence=max(0.0, min(1.0, task.confidence)),
+        )
+
+    def _create(self, place: Placement, now: datetime, op: int) -> Item:
+        item_id = self.store.create_item(
+            title=place.title,
+            project_id=place.project.id,
+            priority=place.priority,
+            estimate_min=place.estimate,
+            energy=place.energy,
+            soft_deadline=place.deadline,
+            tag_confidence=place.confidence,
+            source_message_id=op,
+            now=now,
+            op=op,
+        )
+        item = self.store.get_item(item_id)
+        assert item is not None
+        return item
+
+    # -- ask and the day's plan ---------------------------------------------------------
+
+    async def _ask(
+        self, parsed: ParsedMessage, text: str, now: datetime, op: int, brain: Brain | None
+    ) -> list[Reply]:
+        self._end_coaching()
         mood = self.store.current_mood(now)
         energy = parsed.mood_energy
         minutes = parsed.minutes_available
@@ -420,30 +616,37 @@ class Dispatcher:
         if area_slug is not None and self.store.area_by_slug(area_slug) is None:
             areas = ", ".join(a.slug for a in self.store.areas())
             return [Reply(f'No area "{area_slug}". The areas are {areas}.')]
-        plain = (
-            parsed.mood_energy is None
-            and parsed.minutes_available is None
-            and project_slug is None
-            and area_slug is None
-        )
-        if plain and self.store.plan_for(local_date(now, self.store.tz)) is None:
-            return self.today(now, op)
+        # The first ask of the day is the day's plan. A stated or implied mood shapes it
+        # (plan_day reads the mood); a time window or a project or area asks for a slice.
+        whole_day = parsed.minutes_available is None and project_slug is None and area_slug is None
+        if whole_day and not self._plan_shown(now):
+            return await self.today(now, op, brain, message=text)
         flt = AskFilter(
             mood_energy=energy,
             minutes_available=minutes,
             project_slug=project_slug,
             area_slug=area_slug,
         )
-        return self._slice(flt, now, op, 0)
+        [listing] = self._slice(flt, now, op, 0)
+        if brain is None:
+            return [listing]
+        said = await brain.table(now, op, self.state.live_slice(now), text, listing.text)
+        if said.text is None:
+            return [listing]
+        return [voiced_reply(said.text, listing.text, listing.buttons, fold=False)]
 
-    def today(self, now: datetime, op: int) -> list[Reply]:
-        """The day's plan (plan_day), stored with its reasons, numbered for picking."""
+    def _plan_shown(self, now: datetime) -> bool:
+        """Today's plan was shown as a list (a slow start makes one without showing it)."""
+        stored = self.store.plan_for(local_date(now, self.store.tz))
+        return stored is not None and stored.get("shown", True) is not False
+
+    def _plan(self, now: datetime) -> DayPlan:
+        """plan_day on today's store: the spine alone decides the day."""
         today = local_date(now, self.store.tz)
         self.store.ensure_rest_days(today, self.rng, now)
-        habits = self.store.habits()
-        plan = plan_day(
+        return plan_day(
             items=self.store.open_items(),
-            habits=habits,
+            habits=self.store.habits(),
             habits_done=self.store.habits_done(today),
             areas=self.store.areas(),
             mood=self.store.current_mood(now),
@@ -452,8 +655,19 @@ class Dispatcher:
             today=today,
             assigned_this_week=self.store.assigned_ids(self.store.week_of(now)),
         )
-        self.store.save_plan(today, plan.mode, plan.to_payload(), now)
+
+    def _show_plan(self, plan: DayPlan, now: datetime, op: int, *, shown: bool) -> NumberedSlice:
+        """Store and render the plan. Shown, its numbers become the live list and what it lists
+        counts as surfaced. Made but not shown (the slow start the coach eases him into), it
+        leaves the list he last saw alone, so its numbers keep meaning what he saw."""
+        today = local_date(now, self.store.tz)
+        payload = plan.to_payload()
+        if not shown:
+            payload["shown"] = False
+        self.store.save_plan(today, plan.mode, payload, now)
         rendered = render_day(plan, now, today)
+        if not shown:
+            return rendered
         self.store.record_surfaced(
             [i.id for i in rendered.numbered if i.status == "table"], now, op
         )
@@ -463,7 +677,207 @@ class Dispatcher:
         self.state.slice_filter = AskFilter()
         self.state.slice_offset = 0
         self.state.slice_is_plan = True
-        return [Reply(rendered.text, habit_buttons(plan.habits))]
+        return rendered
+
+    async def today(
+        self, now: datetime, op: int, brain: Brain | None = None, message: str | None = None
+    ) -> list[Reply]:
+        """The day's plan (plan_day), stored with its reasons, numbered for picking.
+
+        With the brain, the plan is spoken as a short morning note and the plain list is
+        folded underneath; without it, or when the voice cannot speak, the plain list alone.
+        """
+        plan = self._plan(now)
+        rendered = self._show_plan(plan, now, op, shown=True)
+        buttons = habit_buttons(plan.habits)
+        if brain is None:
+            return [Reply(rendered.text, buttons)]
+        said = await brain.morning(now, op, self.state.live_slice(now), message)
+        if said.text is not None:
+            return [voiced_reply(said.text, rendered.text, buttons)]
+        plain = f"{rendered.text}\n{PLAIN_BUDGET_NOTE}" if said.budget else rendered.text
+        return [Reply(plain, buttons)]
+
+    # -- the brain: talk, the easing coach, taking a filing back --------------------------
+
+    async def _talk(
+        self,
+        text: str,
+        now: datetime,
+        op: int,
+        brain: Brain | None,
+        action: str | None = None,
+        plain: Reply | None = None,
+    ) -> list[Reply]:
+        """Answer him. The coach keeps the conversation while its session lasts.
+
+        `plain` is the reply when the voice cannot speak; without it, an honest line saying so.
+        """
+        if brain is None:
+            return [plain or Reply(CHITCHAT_TEXT)]
+        live = self.state.live_slice(now)
+        coach = self.state.coaching(now)
+        if coach is not None:
+            said = await brain.coach(
+                coach, now, op, live, text, struggle=None, first_turn=False, action=action
+            )
+            if said.text is not None:
+                self.state.coach_until = now + timedelta(minutes=coach.session_minutes)
+        else:
+            said = await brain.talk(now, op, live, text, action)
+        if said.text is not None:
+            return [Reply(said.text)]
+        if plain is not None:
+            return [plain]
+        return [Reply(TALK_BUDGET_TEXT if said.budget else TALK_DOWN_TEXT)]
+
+    async def _ease(
+        self,
+        parsed: ParsedMessage,
+        text: str,
+        now: datetime,
+        op: int,
+        brain: Brain,
+        action: str | None = None,
+    ) -> list[Reply]:
+        """A low, stuck or overwhelmed moment: a slow start, voiced by the easing coach.
+
+        Code makes the day gentle (a light mood, so plan_day gives the daily habits and one
+        small win); the coach eases him in and keeps the conversation for a while. The list is
+        shown only when he asked for it.
+        """
+        session = self.state.coaching(now)
+        asked = parsed.intent == "ask"
+        if session is not None and not asked:  # already easing him in: keep talking
+            return await self._talk(text, now, op, brain, action)
+        coach = session or coach_for(parsed.struggle)
+        self.store.log_mood("light", parsed.minutes_available, text, now)
+        plan = self._plan(now)
+        rendered = self._show_plan(plan, now, op, shown=asked)
+        said = await brain.coach(
+            coach,
+            now,
+            op,
+            self.state.live_slice(now),
+            text,
+            struggle=parsed.struggle,
+            first_turn=session is None,
+            action=action,
+        )
+        if said.text is not None:
+            self.state.coach = coach
+            self.state.coach_until = now + timedelta(minutes=coach.session_minutes)
+            if asked:
+                return [voiced_reply(said.text, rendered.text, habit_buttons(plan.habits))]
+            return [Reply(said.text)]
+        # The coach could not speak: the gentle plan, plainly and kindly.
+        if not asked:
+            rendered = self._show_plan(plan, now, op, shown=True)
+        note = f"\n{PLAIN_BUDGET_NOTE}" if said.budget else ""
+        return [Reply(f"{GENTLE_TEXT}\n\n{rendered.text}{note}", habit_buttons(plan.habits))]
+
+    def _end_coaching(self) -> None:
+        """He is back in the day (asked for the table, started or closed something)."""
+        self.state.coach = None
+        self.state.coach_until = None
+
+    async def _retract(
+        self, parsed: ParsedMessage, text: str, now: datetime, op: int, brain: Brain | None
+    ) -> list[Reply]:
+        """ "That's not a task": take the filing back off his list, with an Undo for the undo.
+
+        Unnamed, it means the filing he just made, one from the last half hour. An older filing
+        goes back only by name, so a stray "this isn't a task" in the evening never empties the
+        morning's filing; the voice asks instead.
+        """
+        named = [r for r in parsed.item_refs if r.kind != "that"]
+        target: list[Item] | NothingToTake
+        if named:
+            resolved = self._resolve(named, "drop", now)
+            if resolved.problem is not None:
+                return [resolved.problem]
+            target = [i for i in resolved.items if i.status in OPEN]
+            if not target:
+                names = items_line(resolved.items)
+                target = NothingToTake(
+                    Reply(f"Nothing to take back: {names} is already done or off your list."),
+                    f"He says {names} was not a task, but it is already done or off his list, "
+                    "so code changed nothing and there is nothing to take back.",
+                )
+        else:
+            target = self._last_filing(now)
+        if isinstance(target, NothingToTake):
+            return await self._talk(text, now, op, brain, target.action, target.plain)
+        items = target
+        for item in items:
+            self.store.mutate_item(
+                item.id, {"status": "dropped"}, "dropped", now, op, extra={"action": "retract"}
+            )
+            if self.state.current_item_id == item.id:
+                self.state.current_item_id = None
+        names = items_line(items)
+        undo = [[Button("Undo", f"undo:{op}")]]
+        plain = Reply(f"Took {names} off your list. Undo if it was a task after all.", undo)
+        action = (
+            f"Code just took {names} off his list: he says it was not a task, so the filing "
+            "was a mistake. An Undo button sits under your reply."
+        )
+        [reply] = await self._talk(text, now, op, brain, action, plain)
+        return [Reply(reply.text, undo)]
+
+    def _last_filing(self, now: datetime) -> list[Item] | NothingToTake:
+        """What an unnamed "that's not a task" takes back: his newest filing, if he made it in
+        the last half hour and it is still on his list. Otherwise what to say instead."""
+        since = now - timedelta(hours=RETRACT_HOURS)
+        window = timedelta(minutes=RETRACT_MINUTES)
+        newest = self.store.recent_filings(since, 1)
+        filing = newest[0][1] if newest else []
+        filed_at = max((i.created_at for i in filing), default=None)
+        dream = self.store.newest_bucket(since)
+        if (
+            dream is not None
+            and now - dream.created_at <= window
+            and (filed_at is None or dream.created_at >= filed_at)
+        ):
+            return NothingToTake(
+                Reply(
+                    f'Right, that went in as a dream (bucket "{dream.slug}"), not a task, so '
+                    "nothing is on your list for it."
+                ),
+                f"He says something was not a task. The last thing he sent was saved as a dream "
+                f'(bucket "{dream.slug}": {dream.title}), not filed as a task, so nothing went on '
+                "his list and code changed nothing.",
+            )
+        if filed_at is None:
+            return NothingToTake(
+                Reply("Nothing got filed, so there's nothing to take back."),
+                "He says something was not a task, but none of his messages in the last day were "
+                "filed: nothing was filed, so code changed nothing. Tell him that plainly; never "
+                "apologize for a filing that did not happen, and don't offer to take anything "
+                "else back.",
+            )
+        still_open = [i for i in filing if i.status in OPEN]
+        if not still_open:
+            names = items_line(filing)
+            return NothingToTake(
+                Reply(f"Nothing to take back: {names} is already done or off your list."),
+                f"He says something was not a task, but his last filing, {names}, is already "
+                "done or off his list, so code changed nothing.",
+            )
+        if now - filed_at <= window:
+            return still_open
+        names = items_line(still_open)
+        at = f"{filed_at.astimezone(self.store.tz):%H:%M}"
+        say = f'"#{still_open[0].id} isn\'t a task"'
+        return NothingToTake(
+            Reply(
+                "Nothing was filed in the last half hour, so I changed nothing. "
+                f"If you mean {names} from {at}, say {say}."
+            ),
+            f"He says something was not a task, but nothing was filed in the last "
+            f"{RETRACT_MINUTES} minutes, so code changed nothing. His latest filing is {names}, "
+            f"from {at}: ask whether he means that; {say} takes it back.",
+        )
 
     def _slice(self, flt: AskFilter, now: datetime, op: int, offset: int) -> list[Reply]:
         """Compose, render and remember one page of the table; "more" asks for the next."""
@@ -546,7 +960,13 @@ class Dispatcher:
         return Resolved(found)
 
     def _match_title(self, fragment: str) -> list[Item]:
-        words = [w for w in re.findall(r"[a-z0-9]+", fragment.lower()) if len(w) > 2]
+        """Open items whose title holds the fragment, or all its words ("the dentist one" finds
+        "Book a dentist appointment": filler words don't have to be in the title)."""
+        words = [
+            w
+            for w in re.findall(r"[a-z0-9]+", fragment.lower())
+            if len(w) > 2 and w not in _FILLER_WORDS
+        ]
         frag = fragment.lower().strip()
         out: list[Item] = []
         for item in self.store.open_items():
@@ -658,12 +1078,38 @@ class Dispatcher:
             self.state.current_item_id = None
         return Reply(f"#{item.id} {item.title} deferred to {long_day(target)}.")
 
-    # -- mood and undo ------------------------------------------------------------------
+    # -- mood, edit and undo ------------------------------------------------------------
 
-    def _mood(self, parsed: ParsedMessage, text: str, now: datetime) -> list[Reply]:
+    async def _mood(
+        self, parsed: ParsedMessage, text: str, now: datetime, op: int, brain: Brain | None
+    ) -> list[Reply]:
+        """Code sets the mood (and so what the table shows); the brain says it back to him."""
         if parsed.mood_energy is None:
             return self.mood_menu()
-        return [self._set_mood(parsed.mood_energy, parsed.minutes_available, text, now)]
+        energy, minutes = parsed.mood_energy, parsed.minutes_available
+        plain = self._set_mood(energy, minutes, text, now)
+        if brain is None:
+            return [plain]
+        return await self._talk(
+            text, now, op, brain, self._mood_action(energy, minutes, now), plain
+        )
+
+    def _mood_action(self, energy: Energy, minutes: int | None, now: datetime) -> str:
+        until = (now + timedelta(hours=MOOD_TTL_HOURS)).astimezone(self.store.tz)
+        window = f" with {minutes} min free" if minutes else ""
+        if energy == "deep":
+            shows = "everything"
+        else:
+            allowed = [e for e in ENERGIES if e in MOOD_ALLOWS[energy]]
+            shows = f"only {', '.join(allowed)} work"
+        line = (
+            f"Code set his mood to {energy}{window} until {until:%H:%M}; his table shows {shows}."
+        )
+        if energy == "light":
+            line += " A plan made in a light mood is a slow start: daily habits and one small win."
+        if not self._plan_shown(now):
+            line += " He has not seen today's plan yet; \"what's on my table\" brings it."
+        return line
 
     def _set_mood(self, energy: Energy, minutes: int | None, raw: str, now: datetime) -> Reply:
         self.store.log_mood(energy, minutes, raw, now)
@@ -673,6 +1119,104 @@ class Dispatcher:
             f'Mood: {energy}{window} until {until:%H:%M}. Ask "what\'s on my table" '
             "to see what fits."
         )
+
+    def _edit(
+        self, refs: list[ItemRef], edits: list[EditPair], now: datetime, op: int
+    ) -> list[Reply]:
+        """ "41 is deep not admin", "make that P1": change fields by text, under one Undo."""
+        if not edits:
+            return [Reply('What should change? e.g. "41 is deep", "make it P1", "#12 is coinova".')]
+        named = [r for r in refs if r.kind != "that"]
+        if named:
+            resolved = self._resolve(named, "edit", now)
+            if resolved.problem is not None:
+                return [resolved.problem]
+            items = resolved.items
+        else:
+            that = self._that(now)
+            if that is None:
+                return [Reply('Which one? e.g. "41 is deep" or "#41 P1".')]
+            items = [that]
+        lines: list[str] = []
+        changed = False
+        for item in items:
+            if item.status in ("done", "dropped"):
+                lines.append(f"#{item.id} {item.title} is {item.status}. Nothing changed.")
+                continue
+            changes, shown, problems = self._edit_changes(edits)
+            if changes:
+                self.store.mutate_item(item.id, changes, "edited", now, op)
+                changed = True
+                title = changes.get("title", item.title)
+                lines.append(f"#{item.id} {title} → {', '.join(shown)}.")
+            lines.extend(problems)
+        buttons = [[Button("Undo", f"undo:{op}")]] if changed else []
+        return [Reply("\n".join(lines) or "Nothing changed.", buttons)]
+
+    def _edit_changes(self, edits: list[EditPair]) -> tuple[dict[str, Any], list[str], list[str]]:
+        changes: dict[str, Any] = {}
+        shown: list[str] = []
+        problems: list[str] = []
+        for edit in edits:
+            value = edit.value.strip()
+            if edit.field == "title" and value:
+                changes["title"] = value
+                shown.append(f'"{value}"')
+            elif edit.field == "project":
+                project = self.store.project_by_slug(value.lower().lstrip("#"))
+                if project is None or project.status != "active":
+                    problems.append(f'No active project "{value}". /projects lists them.')
+                else:
+                    changes["project_id"] = project.id
+                    shown.append(project.slug)
+            elif edit.field == "energy":
+                energy = _energy_word(value)
+                if energy is None:
+                    problems.append(f'"{value}" isn\'t an energy: deep, light, admin or social.')
+                else:
+                    changes["energy"] = energy
+                    shown.append(energy)
+            elif edit.field == "estimate":
+                minutes = _minutes(value)
+                if minutes is None:
+                    problems.append(f'How long is "{value}"? e.g. 30m or 2h.')
+                else:
+                    changes["estimate_min"] = round_estimate(minutes)
+                    shown.append(fmt_minutes(changes["estimate_min"]))
+            elif edit.field == "priority":
+                match = re.search(r"[1-4]", value)
+                if match is None:
+                    problems.append(f'"{value}" isn\'t a priority: P1 to P4.')
+                else:
+                    changes["priority"] = int(match.group())
+                    shown.append(f"P{match.group()}")
+            elif edit.field == "deadline":
+                if value.lower() in ("", "none", "no deadline", "null"):
+                    changes["soft_deadline"] = None
+                    shown.append("no deadline")
+                    continue
+                try:
+                    day = date.fromisoformat(value)
+                except ValueError:
+                    problems.append(f'Which day is "{value}"?')
+                    continue
+                changes["soft_deadline"] = day.isoformat()
+                shown.append(f"by {long_day(day)}")
+        return changes, shown, problems
+
+    def _that(self, now: datetime) -> Item | None:
+        """ "That": whichever came up last, the item in progress or the one item he filed in the
+        last half hour ("book dentist", then "make that P1", edits the dentist)."""
+        current = self._current_item()
+        filed: Item | None = None
+        for _, filing in self.store.recent_filings(now - timedelta(minutes=THAT_MINUTES), 1):
+            open_ = [i for i in filing if i.status in OPEN]
+            if len(open_) == 1:
+                filed = open_[0]
+        if current is None or filed is None:
+            return current or filed
+        started = current.started_at or current.last_touched_at
+        return filed if filed.created_at > started else current
 
     def _undo(self, now: datetime, op: int, target: int | None = None) -> list[Reply]:
         changes = self.store.undo(now, op, target)
@@ -693,6 +1237,8 @@ class Dispatcher:
     # -- taps ---------------------------------------------------------------------------
 
     def _tap(self, verb: str, args: list[str], now: datetime, op: int) -> list[Reply]:
+        if verb in ("start", "done"):
+            self._end_coaching()
         if verb == "undo":
             return self._undo(now, op, int(args[0]) if args else None)
         if verb == "keep":

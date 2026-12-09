@@ -37,6 +37,8 @@ class Config(StoreConfig):
     model_cheap: str = DEFAULT_MODEL_CHEAP
     model_deep: str = DEFAULT_MODEL_DEEP
     monthly_budget_usd: float = DEFAULT_MONTHLY_BUDGET_USD
+    # What the brain calls him. Empty: his Telegram first name.
+    captain_name: str = ""
 
 
 def _required(env: Mapping[str, str], name: str) -> str:
@@ -83,4 +85,5 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         model_cheap=_optional(source, "SB_MODEL_CHEAP", DEFAULT_MODEL_CHEAP),
         model_deep=_optional(source, "SB_MODEL_DEEP", DEFAULT_MODEL_DEEP),
         monthly_budget_usd=budget,
+        captain_name=source.get("SB_CAPTAIN_NAME", "").strip(),
     )

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import random
 import sqlite3
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 import pytest
@@ -112,6 +112,8 @@ def test_config_reads_the_environment() -> None:
         load_config({k: v for k, v in env.items() if k != "ANTHROPIC_API_KEY"})
     with pytest.raises(ConfigError, match="integer"):
         load_config({**env, "TELEGRAM_ALLOWED_CHAT_ID": "me"})
+    assert cfg.captain_name == ""
+    assert load_config({**env, "SB_CAPTAIN_NAME": " Sid "}).captain_name == "Sid"
 
 
 def test_four_focus_areas_hold_the_seeded_projects(store: Store) -> None:
@@ -206,3 +208,69 @@ def test_habits_log_once_a_day(store: Store) -> None:
     assert not store.log_habit(workout.id, date(2026, 11, 11), NOW)
     assert store.habits_done(date(2026, 11, 11)) == {workout.id}
     assert store.habits_done(date(2026, 11, 12)) == set()
+
+
+def _item(store: Store, title: str, op: int, undoable: bool = True) -> int:
+    inbox = store.project_by_slug("inbox")
+    assert inbox is not None
+    return store.create_item(
+        title=title,
+        project_id=inbox.id,
+        priority=3,
+        estimate_min=30,
+        energy="light",
+        soft_deadline=None,
+        tag_confidence=1.0,
+        source_message_id=None,
+        now=NOW,
+        op=op,
+        undoable=undoable,
+    )
+
+
+def test_recent_messages_read_as_a_conversation(store: Store) -> None:
+    first = store.record_message("in", "hi", NOW - timedelta(hours=7), None)
+    store.record_message("in", "book dentist", NOW - timedelta(minutes=3), None)
+    store.record_message("out", "Filed #1", NOW - timedelta(minutes=3), None)
+    last = store.record_message("in", "what does it mean?", NOW, None)
+    recent = store.recent_messages(NOW - timedelta(hours=6), 5, before_id=last)
+    assert [(m.direction, m.text) for m in recent] == [("in", "book dentist"), ("out", "Filed #1")]
+    assert first not in [m.id for m in store.recent_messages(NOW - timedelta(hours=6), 9)]
+
+
+def test_recent_filings_are_the_captains_newest_first(store: Store) -> None:
+    _item(store, "a", op=10)
+    _item(store, "b", op=11)
+    _item(store, "c", op=11)
+    _item(store, "pushed in", op=12, undoable=False)  # another project's push is not his
+    filings = store.recent_filings(NOW - timedelta(hours=1))
+    assert [(op, [i.title for i in items]) for op, items in filings] == [
+        (11, ["b", "c"]),
+        (10, ["a"]),
+    ]
+
+
+def test_done_between_and_habit_days(store: Store) -> None:
+    item = _item(store, "a", op=1)
+    store.mutate_item(item, {"status": "done", "done_at": "2026-11-11T03:00:00Z"}, "done", NOW, 1)
+    start = NOW.replace(hour=0, minute=0)
+    assert [i.id for i in store.done_between(start, NOW)] == [item]
+    assert store.done_between(start - timedelta(days=1), start) == []
+    store.log_habit(1, NOW.date(), NOW)
+    store.log_habit(1, NOW.date() - timedelta(days=1), NOW)
+    assert store.habit_days(NOW.date() - timedelta(days=1)) == {
+        1: {NOW.date(), NOW.date() - timedelta(days=1)}
+    }
+
+
+def test_spend_by_purpose_and_when_the_plan_was_shown(store: Store) -> None:
+    for purpose, usd in [("parse", 0.001), ("parse", 0.002), ("coach", 0.02)]:
+        store.record_spend(model="m", purpose=purpose, month="2026-11", cost_usd=usd, now=NOW)
+    lines = store.month_spend_by_purpose("2026-11")
+    assert [(x.purpose, x.calls, round(x.usd, 3)) for x in lines] == [
+        ("coach", 1, 0.02),
+        ("parse", 2, 0.003),
+    ]
+    store.save_plan(NOW.date(), "focus", {"tasks": []}, NOW)
+    plan = store.plan_for(NOW.date())
+    assert plan is not None and plan["shown_at"] == "2026-11-11T03:44:00Z"

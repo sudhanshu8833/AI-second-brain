@@ -8,10 +8,15 @@ priority and time, instead of carrying the deciding in their head.
 It is a smart menu, not an autopilot: nothing changes status without a captain
 message or button tap.
 
-Status: MVP (dump, ask, close, mood) plus phase 1 of the alive engine: the four focus
-areas, the day's plan, rest days, to-dos pushed in from other projects, and the monthly
-Claude budget. The brain is split in two: a deterministic spine (this code) owns what
-exists, load, ranking, the rest-day calendar and money; Claude only reads messages.
+Status: MVP (dump, ask, close, mood), phase 1 of the alive engine (the four focus areas,
+the day's plan, rest days, to-dos pushed in from other projects, the monthly Claude budget)
+and phase 2, the brain: it tells a task from talk before filing anything, answers in chat
+from a compact context, voices the morning, and eases him in on a low day with a coach.
+
+The brain is split in two. The deterministic spine (code) owns what exists, the load and
+selection, ranking, the rest-day calendar and money. Claude owns understanding, voice, mood
+and coaching: it reads each message, and it puts into words what code already decided. It
+never picks the plan, the rest days or anything about money.
 
 ## Layout
 
@@ -21,11 +26,15 @@ second_brain/
            assigned vs done), forgotten.py (staleness), markers.py, parse.py (ParsedMessage,
            the flat WireMessage sent to Claude, and the prompt), render.py (reply text and
            buttons), morning.py (the day's plan), restdays.py (the monthly roll),
-           budget.py (prices and the budget rule), fallback.py (reading without Claude)
+           budget.py (prices and the budget rule), fallback.py (reading without Claude),
+           voice.py (the brain's persona, ground rules and briefs, and the context block it
+           reads), coaches.py (the easing coach; area coaches plug in here)
   store/   SQLite (WAL, UTC text times): db.py (connect, migrations), repo.py (queries)
   bot/     dispatch.py (ParsedMessage -> change -> reply, no Telegram), claude.py (the only
-           Claude call, plus the recorded-fixture parser), budget.py (the monthly gate and
-           spend ledger), handlers.py (python-telegram-bot)
+           Claude calls: ClaudeParser reads, ClaudeVoice speaks; plus the recorded-fixture
+           parser), brain.py (context -> voice, with the plain fallbacks), context.py (the
+           compact snapshot the voice reads), budget.py (the monthly gate and spend ledger),
+           handlers.py (python-telegram-bot)
   jobs/    scheduled jobs: the rest-day roll just after midnight
   inbound.py  push a to-do in from another project (see below)
 migrations/  numbered SQL; 001 creates the MVP tables, 002 the alive-engine spine
@@ -33,8 +42,15 @@ launchd/     com.sid.second-brain.plist for the Mac
 tests/       pytest, with recorded Claude fixtures in tests/fixtures/
 ```
 
-Claude (the cheap model, `SB_MODEL_CHEAP`, effort `low`) is used only to turn a message
-into a `ParsedMessage` via structured outputs. Ranking, load and every number shown are code.
+Claude is called in two ways, both through the budget gate. Reading: the cheap model
+(`SB_MODEL_CHEAP`, effort `low`) turns every message into a `ParsedMessage` via structured
+outputs: one or more tasks to file, a command, or talk (never filed), plus his mood and
+whether he is struggling. It sees the last few messages, so "what does it mean?" is a
+question and not a task. Speaking: `ClaudeVoice` puts what code decided into words, from a
+compact snapshot (today's plan and its reasons, progress, open counts, the few items next in
+line, overdue items, habit streaks, the month's spend and the last few messages, never the
+whole history). Mornings, table replies and talk use the cheap model; only the easing coach
+uses the deep one. Ranking, load and every number shown are code.
 
 The schema sent to the API is `WireMessage`: flat, every field required, no nullable or
 union fields ("nothing" is `""`, `0` or `[]`), converted to `ParsedMessage` in code. The API
@@ -51,9 +67,10 @@ python3.12 -m venv .venv
 .venv/bin/mypy
 ```
 
-Tests need no network: `FixtureParser` replays `tests/fixtures/parse_fixtures.jsonl`.
-The fixtures never send the schema, so before changing the parse contract also run the
-opt-in live smoke (a fraction of a cent per model):
+Tests need no network: `FixtureParser` replays `tests/fixtures/parse_fixtures.jsonl` and
+a fake voice stands in for Claude's. The fixtures never send the schema and the fake never
+proves a real voice speaks, so before changing the parse contract or the voice also run the
+opt-in live smoke (a few cents):
 
 ```
 set -a; source ./.env; set +a; SB_LIVE_SMOKE=1 .venv/bin/pytest tests/test_live.py
@@ -81,8 +98,23 @@ Telegram, API key, `SB_DB_PATH` and `SB_TZ` settings, `.env.example` lists:
   past the cap the bot reads messages without Claude (verbs with numbers, asks, and
   otherwise a dump to the inbox with the markers applied). Deep calls may only use 80% of
   the cap. The month is the local calendar month, so it resets on the 1st.
-- `SB_MODEL_CHEAP` (default `claude-haiku-5-5`): the everyday model that files messages.
-- `SB_MODEL_DEEP` (default `claude-opus-5-5`): kept for rare deep moments (phase 2).
+- `SB_MODEL_CHEAP` (default `claude-haiku-5-5`): the everyday model. It reads every
+  message and voices mornings, table replies and talk.
+- `SB_MODEL_DEEP` (default `claude-opus-5-5`): the rare deep moments, today the easing
+  coach. When the deep share of the cap is used up the coach speaks with the cheap model.
+- `SB_CAPTAIN_NAME` (default empty): what the brain calls him. Empty means his Telegram
+  first name.
+
+What it costs, measured live: reading a message about $0.0001, a voiced morning or reply
+about $0.0003 to $0.001 on Haiku, a coach turn about $0.012 to $0.022 on Opus. A heavy month
+(30 messages and a morning every day, a few low days) stays around $1 to $2, far inside the
+cap. Setting `SB_MODEL_CHEAP=claude-sonnet-5-5` gives a richer everyday voice at roughly 20
+times the per-call cost, still well inside it.
+
+When the voice cannot speak (the cap is reached, or the API fails) every reply falls back to
+the plain text: the plan as a list, the filing receipts, the Phase 1 lines. When the cap is
+reached before a message is even read, the bot behaves exactly as Phase 1 did without
+Claude, and says so.
 
 ## Pushing a to-do in from another project
 
@@ -106,23 +138,37 @@ to-do. The installed console script `second-brain-todo` is the same command.
 
 ## Using it
 
-Send `/help` in the chat. In short: type anything to file it (`#project @energy ~2h !p1`
-markers are optional), ask "what's on my table" or "30 min, low energy", reply with a
-number to start one, then "done". `/projects` lists projects by area; send it with lines of
-`slug | Title | importance | keyword, keyword | area` to add or update them.
+Send `/help` in the chat. In short: send a task to file it (several at once, one per line;
+`#project @energy ~2h !p1` markers are optional), ask "what's on my table" or "30 min, low
+energy", reply with a number to start one, then "done". Filed something that was not a task?
+"that's not a task" takes back what you just filed (with an Undo); a filing older than half
+an hour goes back only by name ("#41 isn't a task"), so a stray remark never empties the
+list. "41 is deep, P1" edits an item. Talk to it: "why these?", "what's my state?", "what
+have I spent this month?", or how you feel. `/projects` lists projects by area; send it with
+lines of `slug | Title | importance | keyword, keyword | area` to add or update them.
+
+Talk is answered, never filed: "dump a few tasks" gets an invitation, "what does it mean?"
+an explanation, and a correction is taken back. A low, stuck or overwhelmed message ("I'm
+feeling low, help me", "I'm wasting time") starts the day slowly: code sets a light mood, so
+the day's plan is the slow start (the daily habits and one small win), and the easing coach
+speaks: it acknowledges, slows things down, offers one small step and asks one gentle
+question, and keeps the conversation for a while. Asking for the table hands back to the
+everyday voice.
 
 Everything sits under four focus areas: Income engines (`income`), Investments
 (`investments`), Self & lifestyle (`self`, the daily area) and Skills (`skills`), each with
 the captain's projects (migration 002 seeds them). "what's on in skills" scopes an ask to
 one area.
 
-The day's plan: the first plain "what's on my table" of the day (or `/today` at any time)
-answers with the daily Self & lifestyle habits (tap to mark one done; they never count
-against the cap), at most one other Self & lifestyle item, and up to 3 work tasks from at
-most 2 of the three work areas, with a short "why". Ask again for the full table. If the
-captain's mood is light (tired, meh, fried) it is a slow start: the habits and one task of
-30 minutes or less. On a rest day it is rest. The plan and its reasons are stored per day in
-`daily_plans`.
+The day's plan: the first "what's on my table" of the day (or `/today` at any time) answers
+with the daily Self & lifestyle habits (tap to mark one done; they never count against the
+cap), at most one other Self & lifestyle item, and up to 3 work tasks from at most 2 of the
+three work areas, with a short "why". The brain speaks it as a short morning note, with the
+plain list folded underneath. Ask again for the full table, led by a line or two. The mood
+shapes the day, stated or implied ("slept 4 hours, what's on?" reads as light): a full day,
+a light one (a slow start: the habits and one task of 30 minutes or less), or, when he is
+struggling, the slow start with the coach. On a rest day it is rest. The plan and its
+reasons are stored per day in `daily_plans`.
 
 Rest days: 3 random days a month (any weekday), rolled just after midnight on the 1st (or
 on first use, among the days left, if the bot was down) and stored in `rest_days`. Nothing
@@ -130,12 +176,10 @@ shows them ahead of time; the plan reveals one that morning.
 
 ## Not built yet
 
-Phase 2 of the alive engine: Claude voicing the day's plan and its tone, mood inference
-from check-ins, the gentle-mode coaching copy, the psychologist and specialist coaches
-("I'm low, help me"), the proactive morning ping, and asking "why these?", "what's my
-state?" and "what have I spent this month?" in chat (the stored plans and the spend ledger
-already hold the answers).
+Next for the brain: specialist and area coaches beside the easing one (a physique coach for
+Self & lifestyle, a career coach for Income engines; `core/coaches.py` is where they plug
+in), the proactive morning ping (the bot writing first), and longer-term memory notes.
 
 Later slices: weekly load (Monday prompt, carryover, Sunday report), forgotten nudges in
-messages, tunables from Telegram, search, edit by text, buckets view, backups, Goals
-mirroring, the VPS move, voice notes.
+messages, tunables from Telegram, search, buckets view, backups, Goals mirroring, the VPS
+move, voice notes.

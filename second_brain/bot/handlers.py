@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager, suppress
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
     Application,
     ApplicationHandlerStop,
@@ -23,6 +28,11 @@ log = logging.getLogger(__name__)
 
 Ctx = ContextTypes.DEFAULT_TYPE
 COMMANDS = ("help", "start", "mood", "projects", "today")
+# Telegram's limit is 4096 characters a message; leave room for safety.
+MAX_MESSAGE = 4000
+# Telegram shows "typing..." for about 5 seconds per chat action.
+TYPING_EVERY_S = 4.0
+SORRY_TEXT = "Sorry, something broke on my side. Try that again in a moment."
 
 
 def _markup(reply: Reply) -> InlineKeyboardMarkup | None:
@@ -36,25 +46,96 @@ def _markup(reply: Reply) -> InlineKeyboardMarkup | None:
     )
 
 
+def chunks(text: str, limit: int = MAX_MESSAGE) -> list[str]:
+    """Split a long plain reply on line breaks so each part fits in one Telegram message."""
+    if len(text) <= limit:
+        return [text]
+    parts: list[str] = []
+    current = ""
+    for raw in text.split("\n"):
+        rest = raw
+        while len(rest) > limit:
+            if current:
+                parts.append(current)
+                current = ""
+            parts.append(rest[:limit])
+            rest = rest[limit:]
+        candidate = f"{current}\n{rest}" if current else rest
+        if len(candidate) > limit:
+            parts.append(current)
+            current = rest
+        else:
+            current = candidate
+    if current:
+        parts.append(current)
+    return parts
+
+
+@asynccontextmanager
+async def typing(context: Ctx, chat_id: int) -> AsyncIterator[None]:
+    """Show "typing..." while the brain thinks; a voiced reply can take a few seconds."""
+
+    async def keep_typing() -> None:
+        while True:
+            with suppress(TelegramError):
+                await context.bot.send_chat_action(chat_id, ChatAction.TYPING)
+            await asyncio.sleep(TYPING_EVERY_S)
+
+    task = asyncio.create_task(keep_typing())
+    try:
+        yield
+    finally:
+        task.cancel()
+        with suppress(asyncio.CancelledError):
+            await task
+
+
+async def send_replies(
+    context: Ctx, chat_id: int, replies: list[Reply], dispatcher: Dispatcher
+) -> None:
+    """Send each reply (HTML when it has some, plain otherwise) and record what was sent."""
+    for reply in replies:
+        if reply.html is not None and len(reply.html) <= MAX_MESSAGE:
+            try:
+                sent = await context.bot.send_message(
+                    chat_id, reply.html, parse_mode=ParseMode.HTML, reply_markup=_markup(reply)
+                )
+            except BadRequest as exc:  # HTML Telegram would not take: send it plain
+                log.warning("HTML reply refused (%s); sending plain text", exc)
+            else:
+                dispatcher.store.record_message(
+                    "out", reply.text, dispatcher.clock(), sent.message_id
+                )
+                continue
+        parts = chunks(reply.text)
+        for n, part in enumerate(parts):
+            markup = _markup(reply) if n == len(parts) - 1 else None
+            sent = await context.bot.send_message(chat_id, part, reply_markup=markup)
+            dispatcher.store.record_message("out", part, dispatcher.clock(), sent.message_id)
+
+
 def register(app: Application, dispatcher: Dispatcher, allowed_chat_id: int) -> None:  # type: ignore[type-arg]
     async def guard(update: Update, context: Ctx) -> None:
         """Exactly one chat may talk to the bot. Anything else is dropped with no reply."""
         chat = update.effective_chat
         if chat is None or chat.id != allowed_chat_id:
             raise ApplicationHandlerStop
+        user = update.effective_user
+        if dispatcher.brain is not None and user is not None:
+            dispatcher.brain.learn_name(user.first_name)
 
     async def send(update: Update, context: Ctx, replies: list[Reply]) -> None:
         chat = update.effective_chat
         assert chat is not None
-        for reply in replies:
-            sent = await context.bot.send_message(chat.id, reply.text, reply_markup=_markup(reply))
-            dispatcher.store.record_message("out", reply.text, dispatcher.clock(), sent.message_id)
+        await send_replies(context, chat.id, replies, dispatcher)
 
     async def on_text(update: Update, context: Ctx) -> None:
         message = update.effective_message
         if message is None or message.text is None:
             return
-        await send(update, context, await dispatcher.handle_text(message.text, message.message_id))
+        async with typing(context, message.chat_id):
+            replies = await dispatcher.handle_text(message.text, message.message_id)
+        await send(update, context, replies)
 
     async def on_command(update: Update, context: Ctx) -> None:
         message = update.effective_message
@@ -63,7 +144,9 @@ def register(app: Application, dispatcher: Dispatcher, allowed_chat_id: int) -> 
         head = message.text.split(maxsplit=1)[0]
         rest = message.text[len(head) :].strip()  # keeps line breaks for /projects seeding
         name = head.lstrip("/").split("@", 1)[0].lower()
-        await send(update, context, dispatcher.command(name, rest, message.message_id))
+        async with typing(context, message.chat_id):
+            replies = await dispatcher.command(name, rest, message.message_id)
+        await send(update, context, replies)
 
     async def on_tap(update: Update, context: Ctx) -> None:
         query = update.callback_query
@@ -71,9 +154,18 @@ def register(app: Application, dispatcher: Dispatcher, allowed_chat_id: int) -> 
             return
         await query.answer()
         message_id = query.message.message_id if query.message is not None else None
-        await send(update, context, dispatcher.handle_tap(query.data, message_id))
+        await send(update, context, await dispatcher.handle_tap(query.data, message_id))
+
+    async def on_error(update: object, context: Ctx) -> None:
+        """Log it, and tell him something went wrong rather than leaving him in silence."""
+        log.error("handler failed", exc_info=context.error)
+        chat = update.effective_chat if isinstance(update, Update) else None
+        if chat is not None and chat.id == allowed_chat_id:
+            with suppress(TelegramError):
+                await context.bot.send_message(chat.id, SORRY_TEXT)
 
     app.add_handler(TypeHandler(Update, guard), group=-1)
     app.add_handler(CommandHandler(list(COMMANDS), on_command))
     app.add_handler(CallbackQueryHandler(on_tap))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_error_handler(on_error)

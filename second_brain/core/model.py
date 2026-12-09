@@ -102,6 +102,7 @@ class Mood:
     energy: Energy
     minutes_available: int | None
     at: datetime
+    said: str | None = None  # the captain's own words, when he typed it
 
 
 def round_estimate(minutes: int) -> int:

@@ -50,7 +50,7 @@ async def test_dump_low_confidence_files_a_guess_and_asks(bot: Dispatcher, store
 
     latency = store.project_by_slug("latency-labs")
     assert latency is not None
-    [moved] = bot.handle_tap(f"proj:1:{latency.id}")
+    [moved] = await bot.handle_tap(f"proj:1:{latency.id}")
     assert moved.text == "#1 → latency-labs. Done."
     item = store.get_item(1)
     assert item is not None and item.project_slug == "latency-labs"
@@ -178,18 +178,18 @@ async def test_ambiguous_fragment_asks_with_buttons(bot: Dispatcher, store: Stor
     assert tap_data(reply) == ["done:2", "done:6"]
     item = store.get_item(2)
     assert item is not None and item.status == "table"  # nothing changed yet
-    [closed] = bot.handle_tap("done:6")
+    [closed] = await bot.handle_tap("done:6")
     assert closed.text == "#6 Call Raj about the pooling spec ✓"
 
 
 async def test_drop_p1_asks_first_p3_drops(bot: Dispatcher, store: Store) -> None:
     await seed_table(bot)
     await bot.handle_text("drop the pooling spec")  # ambiguous: two items match
-    [confirm] = bot.handle_tap("drop:2")
+    [confirm] = await bot.handle_tap("drop:2")
     assert confirm.text == "#2 Write the pooling spec is P1. Drop it for good?"
     item = store.get_item(2)
     assert item is not None and item.status == "table"
-    [dropped] = bot.handle_tap("dropok:2")
+    [dropped] = await bot.handle_tap("dropok:2")
     assert dropped.text == "#2 Write the pooling spec dropped."
     assert (await say(bot, "drop the lock-free study")).text == "#5 Study lock-free queues dropped."
 
@@ -240,9 +240,9 @@ async def test_mood_lasts_three_hours(bot: Dispatcher, store: Store, clock: Cloc
 
 
 async def test_mood_buttons(bot: Dispatcher, store: Store) -> None:
-    [menu] = bot.command("mood", "")
+    [menu] = await bot.command("mood", "")
     assert tap_data(menu) == ["mood:deep", "mood:light", "mood:admin", "mood:social"]
-    [set_] = bot.handle_tap("mood:deep")
+    [set_] = await bot.handle_tap("mood:deep")
     assert set_.text.startswith("Mood: deep until")
     mood = store.current_mood(bot.clock())
     assert mood is not None and mood.energy == "deep"
@@ -252,30 +252,30 @@ async def test_show_inbox_and_unknown_project(bot: Dispatcher) -> None:
     await seed_table(bot)
     reply = await say(bot, "show inbox")
     assert reply.text.startswith("Table, Wed 11 Nov · inbox, 0 doing · 0 open")
-    assert "Nothing fits." in reply.text
+    assert reply.text.endswith("Nothing open in inbox yet.")
 
 
 async def test_edit_buttons(bot: Dispatcher, store: Store) -> None:
     await say(bot, "book dentist")
-    [menu] = bot.handle_tap("edit:1")
+    [menu] = await bot.handle_tap("edit:1")
     assert tap_data(menu) == ["ef:1:project", "ef:1:energy", "ef:1:estimate", "ef:1:priority"]
-    [values] = bot.handle_tap("ef:1:priority")
+    [values] = await bot.handle_tap("ef:1:priority")
     assert tap_data(values) == [
         "ev:1:priority:1",
         "ev:1:priority:2",
         "ev:1:priority:3",
         "ev:1:priority:4",
     ]
-    [done] = bot.handle_tap("ev:1:priority:2")
+    [done] = await bot.handle_tap("ev:1:priority:2")
     assert done.text == "#1 → P2. Done."
-    [bad] = bot.handle_tap("ev:1:priority:9")
+    [bad] = await bot.handle_tap("ev:1:priority:9")
     assert bad.text == "That button is out of date."
 
 
-async def test_later_slice_intents_change_nothing(bot: Dispatcher, store: Store) -> None:
-    assert "not built yet" in (await say(bot, "41 is deep not admin")).text
-    assert "Dump a task" in (await say(bot, "hello there")).text
-    assert (await say(bot, "how does this work")).text.startswith("I hold your todos")
+async def test_talk_and_help_file_nothing_without_the_brain(bot: Dispatcher, store: Store) -> None:
+    assert (await say(bot, "41 is deep not admin")).text == "There is no #41."
+    assert "Send me a task" in (await say(bot, "hello there")).text
+    assert (await say(bot, "how does this work")).text.startswith("I'm your second brain.")
     assert store.open_items() == []
 
 
@@ -293,7 +293,7 @@ async def test_every_inbound_message_is_recorded_with_usage(bot: Dispatcher, sto
 
 
 async def test_projects_seed_command(bot: Dispatcher, store: Store) -> None:
-    [reply] = bot.command(
+    [reply] = await bot.command(
         "projects",
         "cross-border | Cross-border settlement | 4 | rbi, settlement\n"
         "coinova | Coinova site and app | 2\n"
@@ -305,7 +305,7 @@ async def test_projects_seed_command(bot: Dispatcher, store: Store) -> None:
     assert "goals: importance must be 1-5" in reply.text
     cb = store.project_by_slug("cross-border")
     assert cb is not None and cb.keywords == ("rbi", "settlement") and cb.importance == 4
-    [listing] = bot.command("projects", "")
+    [listing] = await bot.command("projects", "")
     assert "- inbox · 2 · system" in listing.text
 
 
@@ -329,17 +329,17 @@ async def test_undo_button_undoes_its_own_filing(
     first = await say(bot, "book dentist")
     await say(bot, "study lock-free queues")
     [undo_button] = [d for d in tap_data(first) if d.startswith("undo:")]
-    [reply] = bot.handle_tap(undo_button)
+    [reply] = await bot.handle_tap(undo_button)
     assert reply.text == "Undone: #1 Book dentist, filing removed."
     later = store.get_item(2)
     assert later is not None and later.status == "table"  # the newer filing is untouched
-    [again] = bot.handle_tap(undo_button)
+    [again] = await bot.handle_tap(undo_button)
     assert again.text.startswith("Too late to undo that one")
     clock.advance(minutes=11)
     second = store.conn.execute(
         "SELECT json_extract(payload, '$.op') FROM item_events WHERE item_id = 2"
     ).fetchone()[0]
-    [late] = bot.handle_tap(f"undo:{second}")
+    [late] = await bot.handle_tap(f"undo:{second}")
     assert late.text.startswith("Too late to undo that one")
 
 

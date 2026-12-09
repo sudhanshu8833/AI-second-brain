@@ -61,6 +61,30 @@ class UndoneChange:
     kind: str
 
 
+@dataclass(frozen=True)
+class StoredMessage:
+    id: int
+    direction: str
+    at: datetime
+    text: str
+
+
+@dataclass(frozen=True)
+class StoredBucket:
+    slug: str
+    title: str
+    created_at: datetime
+
+
+@dataclass(frozen=True)
+class SpendLine:
+    """One purpose's share of a month's Claude spend."""
+
+    purpose: str
+    calls: int
+    usd: float
+
+
 def _opt_ts(text: str | None) -> datetime | None:
     return from_db(text) if text else None
 
@@ -161,6 +185,23 @@ class Store:
         )
         return int(cur.lastrowid or 0)
 
+    def recent_messages(
+        self, since: datetime, limit: int, before_id: int | None = None
+    ) -> list[StoredMessage]:
+        """The last `limit` messages no older than `since` (and before message `before_id`).
+
+        Oldest first, so it reads as a conversation.
+        """
+        rows = self.conn.execute(
+            "SELECT id, direction, at, text FROM messages WHERE at >= ? AND (? IS NULL OR id < ?)"
+            " ORDER BY id DESC LIMIT ?",
+            (to_db(since), before_id, before_id, limit),
+        ).fetchall()
+        return [
+            StoredMessage(int(r["id"]), r["direction"], from_db(r["at"]), r["text"])
+            for r in reversed(rows)
+        ]
+
     # -- projects and buckets -----------------------------------------------------------
 
     def projects(self, active_only: bool = False) -> list[Project]:
@@ -224,6 +265,17 @@ class Store:
             "SELECT slug, title FROM buckets WHERE status = 'active' ORDER BY slug"
         )
         return [(r["slug"], r["title"]) for r in rows]
+
+    def newest_bucket(self, since: datetime) -> StoredBucket | None:
+        """The dream or aspiration saved most recently since `since`, if any."""
+        row = self.conn.execute(
+            "SELECT slug, title, created_at FROM buckets WHERE created_at >= ?"
+            " ORDER BY created_at DESC, id DESC LIMIT 1",
+            (to_db(since),),
+        ).fetchone()
+        if row is None:
+            return None
+        return StoredBucket(row["slug"], row["title"], from_db(row["created_at"]))
 
     def bucket_exists(self, slug: str) -> bool:
         row = self.conn.execute("SELECT 1 FROM buckets WHERE slug = ?", (slug,)).fetchone()
@@ -311,6 +363,44 @@ class Store:
                 payload["origin"] = origin
             self._event(item_id, "created", now, payload)
         return item_id
+
+    def done_between(self, start: datetime, end: datetime) -> list[Item]:
+        """Items closed in [start, end), in the order they were closed."""
+        rows = self.conn.execute(
+            _ITEM_SELECT + " WHERE i.status = 'done' AND i.done_at >= ? AND i.done_at < ?"
+            " ORDER BY i.done_at, i.id",
+            (to_db(start), to_db(end)),
+        )
+        return [_row_to_item(r) for r in rows]
+
+    def recent_filings(self, since: datetime, limit: int = 5) -> list[tuple[int, list[Item]]]:
+        """The captain's latest filings since `since`, newest first: (op, items it created).
+
+        A filing is one captain message or tap that created items; pushes from other projects
+        are not undoable and never show up here.
+        """
+        ops = [
+            int(r[0])
+            for r in self.conn.execute(
+                "SELECT json_extract(payload, '$.op') FROM item_events WHERE kind = 'created'"
+                " AND json_extract(payload, '$.undoable') = 1 AND at >= ?"
+                " GROUP BY json_extract(payload, '$.op') ORDER BY MAX(id) DESC LIMIT ?",
+                (to_db(since), limit),
+            )
+        ]
+        out: list[tuple[int, list[Item]]] = []
+        for op in ops:
+            ids = [
+                int(r[0])
+                for r in self.conn.execute(
+                    "SELECT item_id FROM item_events WHERE kind = 'created'"
+                    " AND json_extract(payload, '$.op') = ? ORDER BY item_id",
+                    (op,),
+                )
+            ]
+            items = [i for i in (self.get_item(x) for x in ids) if i is not None]
+            out.append((op, items))
+        return out
 
     def item_by_external_key(self, origin: str, external_key: str) -> Item | None:
         row = self.conn.execute(
@@ -468,10 +558,12 @@ class Store:
         ).fetchone()
         if row is None:
             return None
+        raw = row["raw_text"]
         return Mood(
             energy=cast(Energy, row["energy"]),
             minutes_available=row["minutes_available"],
             at=from_db(row["at"]),
+            said=raw if raw and not raw.startswith("tap:") else None,
         )
 
     # -- habits -------------------------------------------------------------------------
@@ -497,6 +589,15 @@ class Store:
             (habit_id, day.isoformat(), to_db(now)),
         )
         return cur.rowcount == 1
+
+    def habit_days(self, since: date) -> dict[int, set[date]]:
+        """The local days each habit was done on, from `since` on."""
+        out: dict[int, set[date]] = {}
+        for r in self.conn.execute(
+            "SELECT habit_id, day FROM habit_log WHERE day >= ?", (since.isoformat(),)
+        ):
+            out.setdefault(int(r[0]), set()).add(date.fromisoformat(r[1]))
+        return out
 
     # -- rest days ----------------------------------------------------------------------
 
@@ -540,13 +641,14 @@ class Store:
         )
 
     def plan_for(self, day: date) -> dict[str, Any] | None:
+        """The day's plan as last shown: its mode, the stored payload, and when it was shown."""
         row = self.conn.execute(
-            "SELECT mode, payload FROM daily_plans WHERE day = ?", (day.isoformat(),)
+            "SELECT mode, payload, updated_at FROM daily_plans WHERE day = ?", (day.isoformat(),)
         ).fetchone()
         if row is None:
             return None
         payload = json.loads(row["payload"])
-        return {"mode": row["mode"], **payload}
+        return {"mode": row["mode"], **payload, "shown_at": row["updated_at"]}
 
     # -- spend ledger -------------------------------------------------------------------
 
@@ -587,3 +689,12 @@ class Store:
             "SELECT COALESCE(SUM(cost_usd), 0) FROM spend_ledger WHERE month = ?", (month,)
         ).fetchone()
         return float(row[0])
+
+    def month_spend_by_purpose(self, month: str) -> list[SpendLine]:
+        """The month's spend per purpose (parse, talk, morning, coach), largest first."""
+        rows = self.conn.execute(
+            "SELECT purpose, COUNT(*) AS calls, SUM(cost_usd) AS usd FROM spend_ledger"
+            " WHERE month = ? GROUP BY purpose ORDER BY usd DESC, purpose",
+            (month,),
+        )
+        return [SpendLine(r["purpose"], int(r["calls"]), float(r["usd"])) for r in rows]

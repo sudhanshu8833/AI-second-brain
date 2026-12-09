@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -19,41 +20,60 @@ class Button:
 
 @dataclass(frozen=True)
 class Reply:
+    """One message. `text` is plain and is what gets recorded; `html`, when set, is sent instead
+    (the voice with the plain list folded underneath)."""
+
     text: str
     buttons: list[list[Button]] = field(default_factory=list)
+    html: str | None = None
 
 
 HELP_TEXT = """\
-I hold your todos, projects and dreams and lay out the table. You pick; I never start anything.
+I'm your second brain. I keep your to-dos, projects and dreams, and every day I help you pick
+the few that matter. I never start anything on my own.
 
-Today: your first "what's on my table" of the day (or /today) gives the day's plan: the daily
-  habits plus about 3 work tasks from at most 2 work areas. Some days are rest days.
+Your day: "what's on my table" (or /today) walks you through today's plan: your daily habits
+  plus about 3 tasks from at most 2 work areas. A few days a month are rest days.
 
-Dump: just type it. "renew the SSL cert before friday, 20 min"
-  Optional markers: #project @deep|light|admin|social ~30m|~2h !p1..!p4
-Ask: "what's on my table", "30 min, low energy", "deep, 2h", "anything quick?",
-  "what's on for <project>", "what's on in skills", "show inbox".
-  Reply with a number to start it; "more" for the next 5.
-Close: "done 41", "done the dentist thing", "done" (your current item).
-  Also: "park 38", "drop 22", "defer 17 to next week", "undo" (last change, 10 min).
-Mood: "mood: light", "I'm fried", or /mood. Lasts 3 hours.
+Add things: just send them. "renew the passport before the 20th"
+  Several at once? One per line. Optional markers: #project @deep|light|admin|social
+  ~30m|~2h !p1..!p4. Filed something that wasn't a task? "that's not a task" takes it back
+  (an older one by name: "#41 isn't a task").
+Pick: reply with a number from a list; "more" shows the next 5. Or ask: "30 min, low energy",
+  "deep, 2h", "anything quick?", "what's on in skills", "what's on for coinova", "show inbox".
+Finish: "done 41", "done the dentist thing", or just "done".
+  Also "park 38", "drop 22", "defer 17 to next week", "41 is deep, P1",
+  and "undo" (your last change, within 10 minutes).
+Talk to me: "why these?", "how am I doing today?", "what have I spent this month?",
+  or just tell me how you're feeling. Low day? Say so, and we'll start slow.
+Mood: "I'm fried", "feeling sharp", or /mood. It lasts 3 hours and shapes what I show you.
+
 Priorities: P1 now, P2 this week, P3 soon, P4 someday.
-
-Areas: income, investments, self (daily), skills. Each holds projects.
-/projects lists projects by area. To add or update, send /projects with one per line:
-  slug | Title | importance 1-5 | keyword, keyword | area
-/mood sets your energy with a tap. /help shows this."""
+Areas: income, investments, self (daily), skills. /projects lists projects by area; to add or
+  update, send /projects with one per line: slug | Title | importance 1-5 | keyword, kw | area"""
 
 NOT_YET_TEXT = {
-    "weekly": 'The weekly report is not built yet. For now: "what\'s on my table".',
-    "assign": "Assigning items to the week is not built yet. Everything stays on the table.",
-    "edit": "Editing by text is not built yet. Tap Edit under the item's filing message.",
-    "search": 'Search is not built yet. "what\'s on my table" shows what is open.',
+    "weekly": "The weekly review isn't built yet. For now, \"what's on my table\" shows where "
+    "things stand.",
+    "assign": "Planning the week isn't built yet, so everything stays on the table for now.",
+    "search": "Search isn't built yet. \"what's on my table\" shows everything that is open.",
 }
 
+# What talk gets when the bot runs without the brain (no voice configured).
 CHITCHAT_TEXT = (
-    'I file things and lay out your table. Dump a task, ask "what\'s on my table", or /help.'
+    'I keep your to-dos and plan your day. Send me a task, ask "what\'s on my table", or /help.'
 )
+# Talk, when the voice could not answer.
+TALK_DOWN_TEXT = (
+    "Sorry, I couldn't put a reply together just now (the AI didn't answer), so nothing changed. "
+    'Try me again in a minute, or ask "what\'s on my table".'
+)
+TALK_BUDGET_TEXT = (
+    "This month's AI budget is nearly used up, so I can't chat until the 1st. Filing, your "
+    "plan and everything else still work."
+)
+# Under a plain plan when the voice was skipped because the budget is spent.
+PLAIN_BUDGET_NOTE = "(This month's AI budget is nearly used up, so here's the plain list.)"
 
 
 def fmt_minutes(minutes: int) -> str:
@@ -93,6 +113,68 @@ def filed_buttons(
         rows.append([Button(slug, f"proj:{item_id}:{pid}") for pid, slug in project_choices])
     rows.append([Button("Edit", f"edit:{item_id}"), Button("Undo", f"undo:{op}")])
     return rows
+
+
+@dataclass(frozen=True)
+class Filed:
+    """One line of a multi-task filing: an item, or a dream saved as a bucket."""
+
+    item: Item | None = None
+    guessed: bool = False
+    bucket: str | None = None
+    note: str | None = None
+
+
+def filed_many_text(filed: list[Filed]) -> str:
+    """'Filed 3:' and one line per item, guesses marked, in the order he sent them."""
+    items = [f for f in filed if f.item is not None]
+    lines = [f"Filed {len(items)}:" if items else "Nothing new filed."]
+    for f in filed:
+        if f.item is not None:
+            item = f.item
+            where = f"{item.project_slug} (a guess)" if f.guessed else item.project_slug
+            deadline = f" · by {long_day(item.soft_deadline)}" if item.soft_deadline else ""
+            lines.append(
+                f"#{item.id} {item.title} · {where} · {item.energy} · "
+                f"{fmt_minutes(item.estimate_min)} · P{item.priority}{deadline}"
+            )
+        elif f.bucket is not None:
+            lines.append(f'Saved as a dream: bucket "{f.bucket}"')
+        if f.note:
+            lines.append(f"  {f.note}")
+    if any(f.guessed for f in filed):
+        lines.append("Tap Edit to fix a guess.")
+    return "\n".join(lines)
+
+
+def filed_many_buttons(filed: list[Filed], op: int) -> list[list[Button]]:
+    edits = [Button(f"Edit #{f.item.id}", f"edit:{f.item.id}") for f in filed if f.item]
+    rows = [edits[i : i + 3] for i in range(0, len(edits), 3)]
+    if edits:
+        many = len(edits) > 1
+        if any(f.bucket is not None for f in filed):  # Undo takes back tasks; a dream stays
+            label = "Undo the tasks" if many else "Undo the task"
+        else:
+            label = "Undo all" if many else "Undo"
+        rows.append([Button(label, f"undo:{op}")])
+    return rows
+
+
+def voiced_reply(
+    speech: str,
+    plain: str | None = None,
+    buttons: list[list[Button]] | None = None,
+    *,
+    fold: bool = True,
+) -> Reply:
+    """The voice on top, the plain list quoted underneath: folded (a morning's plan, there to
+    check) or open (a list he asked to see)."""
+    out = html.escape(speech, quote=False)
+    if plain:
+        tag = "blockquote expandable" if fold else "blockquote"
+        out += f"\n\n<{tag}>{html.escape(plain, quote=False)}</blockquote>"
+    text = f"{speech}\n\n{plain}" if plain else speech
+    return Reply(text, buttons or [], html=out)
 
 
 def mood_label(energy: Energy) -> str:
@@ -170,9 +252,15 @@ def render_slice(
         add(sl.stretch.item)
     if not sl.doing and not sl.shown and sl.quick_win is None and sl.stretch is None:
         lines.append("")
-        lines.append(
-            'Nothing fits. Try a longer window, another mood, or just "what\'s on my table".'
-        )
+        scope = flt.project_slug or flt.area_slug
+        if open_n == 0 and scope is None:
+            lines.append("Your list is empty. Send me what's on your mind, one per line.")
+        elif open_n == 0:
+            lines.append(f"Nothing open in {scope} yet.")
+        else:
+            lines.append(
+                'Nothing fits. Try a longer window, another mood, or just "what\'s on my table".'
+            )
     if numbered:
         hidden = ""
         if sl.hidden_energies and not offset:
@@ -235,13 +323,17 @@ def render_day(plan: DayPlan, now: datetime, today: date) -> NumberedSlice:
             add(p.item, p.reasons)
     if plan.tasks:
         title = "One tiny win" if plan.mode == "gentle" else "Work"
-        if plan.work_areas:
-            title += f" · {', '.join(plan.work_areas)}"
+        # Items with no area (inbox, life-admin) take a work slot too: name them with the areas.
+        unfiled = sorted({p.item.project_slug for p in plan.tasks if p.item.area_slug is None})
+        if plan.work_areas or unfiled:
+            title += f" · {', '.join([*plan.work_areas, *unfiled])}"
         lines += ["", title]
         for p in plan.tasks:
             add(p.item, p.reasons)
+    elif plan.mode == "focus" and plan.lifestyle:
+        lines += ["", "No work fits today."]
     elif plan.mode == "focus":
-        lines += ["", 'No open work. Dump something, or "what\'s on my table" for everything.']
+        lines += ["", "Nothing on your list fits today. Send me what's on your mind, one per line."]
     if plan.mode == "focus" and plan.why:
         lines += ["", "Why: " + " ".join(plan.why)]
     lines.append("")
