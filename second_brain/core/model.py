@@ -8,6 +8,7 @@ from typing import Literal
 
 Energy = Literal["deep", "light", "admin", "social"]
 Status = Literal["table", "doing", "done", "dropped"]
+AreaKind = Literal["work", "daily"]
 
 ENERGIES: tuple[Energy, ...] = ("deep", "light", "admin", "social")
 ESTIMATE_BUCKETS: tuple[int, ...] = (15, 30, 60, 120, 240)
@@ -51,6 +52,26 @@ class Project:
     status: str
     keywords: tuple[str, ...]
     is_system: bool
+    area_slug: str | None = None
+
+
+@dataclass(frozen=True)
+class Area:
+    """One of the captain's four focus areas. 'daily' runs every day outside the work cap."""
+
+    id: int
+    slug: str
+    title: str
+    kind: AreaKind
+    position: int
+
+
+@dataclass(frozen=True)
+class Habit:
+    id: int
+    slug: str
+    title: str
+    project_slug: str
 
 
 @dataclass(frozen=True)
@@ -71,6 +92,9 @@ class Item:
     done_at: datetime | None
     surfaced_count: int
     project_active: bool = True
+    area_slug: str | None = None
+    area_kind: AreaKind | None = None
+    origin: str | None = None
 
 
 @dataclass(frozen=True)

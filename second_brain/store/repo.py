@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import sqlite3
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
@@ -14,12 +15,16 @@ from zoneinfo import ZoneInfo
 from second_brain.core.model import (
     MOOD_TTL_HOURS,
     UNDO_WINDOW_MINUTES,
+    Area,
+    AreaKind,
     Energy,
+    Habit,
     Item,
     Mood,
     Project,
     Status,
 )
+from second_brain.core.restdays import month_key, roll_rest_days
 from second_brain.core.timeutil import from_db, iso_week, local_date, to_db
 
 # Columns a mutation may change; each is snapshotted into the event payload for undo.
@@ -39,8 +44,13 @@ _MUTABLE = (
 
 _ITEM_SELECT = """
 SELECT i.*, p.slug AS project_slug, p.importance AS project_importance,
-       p.status AS project_status
+       p.status AS project_status, a.slug AS area_slug, a.kind AS area_kind
 FROM items i JOIN projects p ON p.id = i.project_id
+LEFT JOIN areas a ON a.id = p.area_id
+"""
+
+_PROJECT_SELECT = """
+SELECT p.*, a.slug AS area_slug FROM projects p LEFT JOIN areas a ON a.id = p.area_id
 """
 
 
@@ -74,6 +84,9 @@ def _row_to_item(row: sqlite3.Row) -> Item:
         done_at=_opt_ts(row["done_at"]),
         surfaced_count=row["surfaced_count"],
         project_active=row["project_status"] == "active",
+        area_slug=row["area_slug"],
+        area_kind=cast(AreaKind | None, row["area_kind"]),
+        origin=row["origin"],
     )
 
 
@@ -87,6 +100,17 @@ def _row_to_project(row: sqlite3.Row) -> Project:
         status=row["status"],
         keywords=tuple(str(k) for k in keywords),
         is_system=bool(row["is_system"]),
+        area_slug=row["area_slug"],
+    )
+
+
+def _row_to_area(row: sqlite3.Row) -> Area:
+    return Area(
+        id=row["id"],
+        slug=row["slug"],
+        title=row["title"],
+        kind=cast(AreaKind, row["kind"]),
+        position=row["position"],
     )
 
 
@@ -140,38 +164,60 @@ class Store:
     # -- projects and buckets -----------------------------------------------------------
 
     def projects(self, active_only: bool = False) -> list[Project]:
-        sql = "SELECT * FROM projects"
+        sql = _PROJECT_SELECT
         if active_only:
-            sql += " WHERE status = 'active'"
-        return [_row_to_project(r) for r in self.conn.execute(sql + " ORDER BY slug")]
+            sql += " WHERE p.status = 'active'"
+        return [_row_to_project(r) for r in self.conn.execute(sql + " ORDER BY p.slug")]
 
     def project_by_slug(self, slug: str) -> Project | None:
-        row = self.conn.execute("SELECT * FROM projects WHERE slug = ?", (slug,)).fetchone()
+        row = self.conn.execute(_PROJECT_SELECT + " WHERE p.slug = ?", (slug,)).fetchone()
         return _row_to_project(row) if row else None
 
     def project_by_id(self, project_id: int) -> Project | None:
-        row = self.conn.execute("SELECT * FROM projects WHERE id = ?", (project_id,)).fetchone()
+        row = self.conn.execute(_PROJECT_SELECT + " WHERE p.id = ?", (project_id,)).fetchone()
         return _row_to_project(row) if row else None
 
     def upsert_project(
-        self, slug: str, title: str, importance: int, keywords: list[str], now: datetime
+        self,
+        slug: str,
+        title: str,
+        importance: int,
+        keywords: list[str],
+        now: datetime,
+        area_slug: str | None = None,
     ) -> bool:
-        """Create or update a project; returns True when it was created."""
+        """Create or update a project; returns True when it was created.
+
+        `area_slug` sets the project's area; None leaves it as it is.
+        """
         ts = to_db(now)
+        area = self.area_by_slug(area_slug) if area_slug else None
+        if area_slug and area is None:
+            raise KeyError(area_slug)
         existing = self.project_by_slug(slug)
         if existing is None:
             self.conn.execute(
-                "INSERT INTO projects (slug, title, importance, keywords, created_at, updated_at)"
-                " VALUES (?, ?, ?, ?, ?, ?)",
-                (slug, title, importance, json.dumps(keywords), ts, ts),
+                "INSERT INTO projects (slug, title, importance, keywords, area_id, created_at,"
+                " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (slug, title, importance, json.dumps(keywords), area.id if area else None, ts, ts),
             )
             return True
         self.conn.execute(
-            "UPDATE projects SET title = ?, importance = ?, keywords = ?, updated_at = ?"
-            " WHERE id = ?",
-            (title, importance, json.dumps(keywords), ts, existing.id),
+            "UPDATE projects SET title = ?, importance = ?, keywords = ?,"
+            " area_id = COALESCE(?, area_id), updated_at = ? WHERE id = ?",
+            (title, importance, json.dumps(keywords), area.id if area else None, ts, existing.id),
         )
         return False
+
+    # -- areas --------------------------------------------------------------------------
+
+    def areas(self) -> list[Area]:
+        rows = self.conn.execute("SELECT * FROM areas ORDER BY position")
+        return [_row_to_area(r) for r in rows]
+
+    def area_by_slug(self, slug: str) -> Area | None:
+        row = self.conn.execute("SELECT * FROM areas WHERE slug = ?", (slug,)).fetchone()
+        return _row_to_area(row) if row else None
 
     def buckets(self) -> list[tuple[str, str]]:
         rows = self.conn.execute(
@@ -230,13 +276,18 @@ class Store:
         source_message_id: int | None,
         now: datetime,
         op: int,
+        origin: str | None = None,
+        external_key: str | None = None,
+        notes: str | None = None,
+        undoable: bool = True,
     ) -> int:
         ts = to_db(now)
         with self.tx():
             cur = self.conn.execute(
                 "INSERT INTO items (title, project_id, priority, estimate_min, energy,"
                 " soft_deadline, created_at, last_touched_at, source_message_id, tag_confidence,"
-                " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                " updated_at, origin, external_key, notes)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     title,
                     project_id,
@@ -249,11 +300,23 @@ class Store:
                     source_message_id,
                     tag_confidence,
                     ts,
+                    origin,
+                    external_key,
+                    notes,
                 ),
             )
             item_id = int(cur.lastrowid or 0)
-            self._event(item_id, "created", now, {"op": op, "undoable": True})
+            payload: dict[str, Any] = {"op": op, "undoable": undoable}
+            if origin:
+                payload["origin"] = origin
+            self._event(item_id, "created", now, payload)
         return item_id
+
+    def item_by_external_key(self, origin: str, external_key: str) -> Item | None:
+        row = self.conn.execute(
+            _ITEM_SELECT + " WHERE i.origin = ? AND i.external_key = ?", (origin, external_key)
+        ).fetchone()
+        return _row_to_item(row) if row else None
 
     def mutate_item(
         self,
@@ -410,3 +473,117 @@ class Store:
             minutes_available=row["minutes_available"],
             at=from_db(row["at"]),
         )
+
+    # -- habits -------------------------------------------------------------------------
+
+    def habits(self) -> list[Habit]:
+        rows = self.conn.execute(
+            "SELECT h.*, p.slug AS project_slug FROM habits h JOIN projects p"
+            " ON p.id = h.project_id WHERE h.active = 1 ORDER BY h.position, h.id"
+        )
+        return [Habit(r["id"], r["slug"], r["title"], r["project_slug"]) for r in rows]
+
+    def habit_by_id(self, habit_id: int) -> Habit | None:
+        return next((h for h in self.habits() if h.id == habit_id), None)
+
+    def habits_done(self, day: date) -> set[int]:
+        rows = self.conn.execute("SELECT habit_id FROM habit_log WHERE day = ?", (day.isoformat(),))
+        return {int(r[0]) for r in rows}
+
+    def log_habit(self, habit_id: int, day: date, now: datetime) -> bool:
+        """Mark a habit done for `day`; False when it already was."""
+        cur = self.conn.execute(
+            "INSERT OR IGNORE INTO habit_log (habit_id, day, at) VALUES (?, ?, ?)",
+            (habit_id, day.isoformat(), to_db(now)),
+        )
+        return cur.rowcount == 1
+
+    # -- rest days ----------------------------------------------------------------------
+
+    def rest_days(self, month: str) -> list[date]:
+        rows = self.conn.execute("SELECT day FROM rest_days WHERE month = ? ORDER BY day", (month,))
+        return [date.fromisoformat(r[0]) for r in rows]
+
+    def save_rest_days(self, month: str, days: list[date], now: datetime) -> None:
+        with self.tx():
+            for day in days:
+                self.conn.execute(
+                    "INSERT INTO rest_days (day, month, rolled_at) VALUES (?, ?, ?)",
+                    (day.isoformat(), month, to_db(now)),
+                )
+
+    def ensure_rest_days(self, today: date, rng: random.Random, now: datetime) -> list[date]:
+        """The rest days of `today`'s month, rolling them first if the month has none yet."""
+        month = month_key(today)
+        days = self.rest_days(month)
+        if days:
+            return days
+        days = roll_rest_days(today, rng)
+        self.save_rest_days(month, days, now)
+        return days
+
+    def is_rest_day(self, day: date) -> bool:
+        row = self.conn.execute(
+            "SELECT 1 FROM rest_days WHERE day = ?", (day.isoformat(),)
+        ).fetchone()
+        return row is not None
+
+    # -- the day's plan -----------------------------------------------------------------
+
+    def save_plan(self, day: date, mode: str, payload: Mapping[str, Any], now: datetime) -> None:
+        ts = to_db(now)
+        self.conn.execute(
+            "INSERT INTO daily_plans (day, mode, payload, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?) ON CONFLICT(day) DO UPDATE SET mode = excluded.mode,"
+            " payload = excluded.payload, updated_at = excluded.updated_at",
+            (day.isoformat(), mode, json.dumps(payload, default=str), ts, ts),
+        )
+
+    def plan_for(self, day: date) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT mode, payload FROM daily_plans WHERE day = ?", (day.isoformat(),)
+        ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row["payload"])
+        return {"mode": row["mode"], **payload}
+
+    # -- spend ledger -------------------------------------------------------------------
+
+    def record_spend(
+        self,
+        *,
+        model: str,
+        purpose: str,
+        month: str,
+        cost_usd: float,
+        now: datetime,
+        input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_write_tokens: int = 0,
+        cache_read_tokens: int = 0,
+        estimated: bool = False,
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO spend_ledger (at, month, model, purpose, input_tokens, output_tokens,"
+            " cache_write_tokens, cache_read_tokens, cost_usd, estimated)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                to_db(now),
+                month,
+                model,
+                purpose,
+                input_tokens,
+                output_tokens,
+                cache_write_tokens,
+                cache_read_tokens,
+                cost_usd,
+                int(estimated),
+            ),
+        )
+
+    def month_spend(self, month: str) -> float:
+        row = self.conn.execute(
+            "SELECT COALESCE(SUM(cost_usd), 0) FROM spend_ledger WHERE month = ?", (month,)
+        ).fetchone()
+        return float(row[0])

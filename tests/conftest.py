@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -87,8 +88,7 @@ def parser() -> FixtureParser:
     return FixtureParser(FIXTURES)
 
 
-@pytest.fixture
-def bot(store: Store, parser: FixtureParser, clock: Clock) -> Dispatcher:
+def _dispatcher(store: Store, parser: FixtureParser, clock: Clock) -> Dispatcher:
     for slug, title, importance, kw in [
         ("shankhanadha", "Shankhanadha platform", 5, ["ssl", "otp", "pooling"]),
         ("coinova", "Coinova site", 3, ["landing"]),
@@ -96,4 +96,17 @@ def bot(store: Store, parser: FixtureParser, clock: Clock) -> Dispatcher:
         ("hft-prep", "HFT prep", 4, ["c++", "lock-free"]),
     ]:
         store.upsert_project(slug, title, importance, kw, NOW)
-    return Dispatcher(store, parser, clock=clock)
+    return Dispatcher(store, parser, clock=clock, rng=random.Random(7))
+
+
+@pytest.fixture
+def day_bot(store: Store, parser: FixtureParser, clock: Clock) -> Dispatcher:
+    """A bot on a fresh day: the first plain ask gives the day's plan."""
+    return _dispatcher(store, parser, clock)
+
+
+@pytest.fixture
+def bot(store: Store, parser: FixtureParser, clock: Clock) -> Dispatcher:
+    """A bot whose day's plan was already shown today, so a plain ask gives the full table."""
+    store.save_plan(TODAY, "focus", {"tasks": []}, NOW)
+    return _dispatcher(store, parser, clock)

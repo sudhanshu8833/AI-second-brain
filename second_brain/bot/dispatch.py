@@ -7,15 +7,16 @@ mutation, and each one changes only what that message or tap asked for.
 from __future__ import annotations
 
 import logging
+import random
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
 
-import anthropic
-
-from second_brain.bot.claude import ParseError
+from second_brain.bot.budget import BudgetExhaustedError
+from second_brain.bot.claude import PARSE_FAILURES
+from second_brain.core.fallback import fallback_parse
 from second_brain.core.markers import extract_markers
 from second_brain.core.model import (
     CONFIDENCE_THRESHOLD,
@@ -29,6 +30,7 @@ from second_brain.core.model import (
     Energy,
     Item,
 )
+from second_brain.core.morning import plan_day
 from second_brain.core.parse import (
     ItemRef,
     ParseContext,
@@ -48,7 +50,9 @@ from second_brain.core.render import (
     filed_buttons,
     filed_text,
     fmt_minutes,
+    habit_buttons,
     mood_buttons,
+    render_day,
     render_slice,
     surfaced_ids,
 )
@@ -60,6 +64,7 @@ log = logging.getLogger(__name__)
 _DIGITS = re.compile(r"^\s*#?(\d{1,6})\s*$")
 _SLUG = re.compile(r"^[a-z0-9][a-z0-9-]{0,39}$")
 MAX_PROJECT_BUTTONS = 3
+BUDGET_NOTE = "(This month's AI budget is used up, so I read that without AI.)"
 
 
 @dataclass
@@ -71,6 +76,7 @@ class ChatState:
     slice_at: datetime | None = None
     slice_filter: AskFilter = field(default_factory=AskFilter)
     slice_offset: int = 0
+    slice_is_plan: bool = False
     current_item_id: int | None = None
 
     def live_slice(self, now: datetime) -> list[int]:
@@ -104,11 +110,16 @@ def _slugify(text: str) -> str:
 
 class Dispatcher:
     def __init__(
-        self, store: Store, parser: Parser, clock: Callable[[], datetime] | None = None
+        self,
+        store: Store,
+        parser: Parser,
+        clock: Callable[[], datetime] | None = None,
+        rng: random.Random | None = None,
     ) -> None:
         self.store = store
         self.parser = parser
         self.clock = clock or (lambda: datetime.now(store.tz))
+        self.rng = rng or random.SystemRandom()
         self.state = ChatState()
 
     # -- entry points -------------------------------------------------------------------
@@ -119,6 +130,8 @@ class Dispatcher:
             op = self.store.record_message(
                 "in", text, now, telegram_message_id, parsed_intent={"intent": "more"}
             )
+            if self.state.slice_is_plan:
+                return self._slice(AskFilter(), now, op, 0)
             return self._slice(self.state.slice_filter, now, op, self.state.slice_offset + 5)
         shortcut = self._shortcut(text, now)
         if shortcut is not None:
@@ -128,11 +141,25 @@ class Dispatcher:
             return self.dispatch(shortcut, text, now, op)
 
         ctx = self._parse_context(now)
-        system = build_system_prompt(self.store.projects(active_only=True), self.store.buckets())
+        system = build_system_prompt(
+            self.store.projects(active_only=True), self.store.buckets(), self.store.areas()
+        )
         user_turn = build_user_turn(text, ctx, self.store.tz.key)
         try:
             result = await self.parser.parse(text, system, user_turn)
-        except (anthropic.APIError, ParseError) as exc:
+        except BudgetExhaustedError:
+            parsed = fallback_parse(text)
+            op = self.store.record_message(
+                "in",
+                text,
+                now,
+                telegram_message_id,
+                parsed_intent={**parsed.model_dump(mode="json"), "fallback": "budget"},
+            )
+            replies = self.dispatch(parsed, text, now, op)
+            first = replies[0]
+            return [Reply(f"{first.text}\n{BUDGET_NOTE}", first.buttons), *replies[1:]]
+        except PARSE_FAILURES as exc:
             log.warning("parse failed: %s", exc)
             self.store.record_message("in", text, now, telegram_message_id)
             return [
@@ -162,11 +189,15 @@ class Dispatcher:
     def command(
         self, name: str, args_text: str, telegram_message_id: int | None = None
     ) -> list[Reply]:
-        """Slash commands: /help (and /start), /mood, /projects."""
+        """Slash commands: /help (and /start), /mood, /projects, /today."""
         now = self.clock()
-        self.store.record_message("in", f"/{name} {args_text}".strip(), now, telegram_message_id)
+        op = self.store.record_message(
+            "in", f"/{name} {args_text}".strip(), now, telegram_message_id
+        )
         if name == "mood":
             return self.mood_menu()
+        if name == "today":
+            return self.today(now, op)
         if name == "projects":
             return self.projects_command(args_text)
         return self.help()
@@ -213,7 +244,12 @@ class Dispatcher:
                 if len(parts) > 3
                 else []
             )
-            if self.store.upsert_project(slug, title, importance, keywords, now):
+            area = parts[4].lower() if len(parts) > 4 and parts[4] else None
+            if area is not None and self.store.area_by_slug(area) is None:
+                areas = ", ".join(a.slug for a in self.store.areas())
+                errors.append(f"{slug}: area must be one of {areas}")
+                continue
+            if self.store.upsert_project(slug, title, importance, keywords, now, area):
                 created.append(slug)
             else:
                 updated.append(slug)
@@ -376,10 +412,58 @@ class Dispatcher:
             if minutes is None:
                 minutes = mood.minutes_available
         project_slug = parsed.project_filter.lower() if parsed.project_filter else None
+        area_slug = parsed.area_filter.lower() if parsed.area_filter else None
+        if project_slug is not None and self.store.area_by_slug(project_slug) is not None:
+            area_slug, project_slug = project_slug, None  # "what's on for skills"
         if project_slug is not None and self.store.project_by_slug(project_slug) is None:
             return [Reply(f'No project "{project_slug}". /projects lists them.')]
-        flt = AskFilter(mood_energy=energy, minutes_available=minutes, project_slug=project_slug)
+        if area_slug is not None and self.store.area_by_slug(area_slug) is None:
+            areas = ", ".join(a.slug for a in self.store.areas())
+            return [Reply(f'No area "{area_slug}". The areas are {areas}.')]
+        plain = (
+            parsed.mood_energy is None
+            and parsed.minutes_available is None
+            and project_slug is None
+            and area_slug is None
+        )
+        if plain and self.store.plan_for(local_date(now, self.store.tz)) is None:
+            return self.today(now, op)
+        flt = AskFilter(
+            mood_energy=energy,
+            minutes_available=minutes,
+            project_slug=project_slug,
+            area_slug=area_slug,
+        )
         return self._slice(flt, now, op, 0)
+
+    def today(self, now: datetime, op: int) -> list[Reply]:
+        """The day's plan (plan_day), stored with its reasons, numbered for picking."""
+        today = local_date(now, self.store.tz)
+        self.store.ensure_rest_days(today, self.rng, now)
+        habits = self.store.habits()
+        plan = plan_day(
+            items=self.store.open_items(),
+            habits=habits,
+            habits_done=self.store.habits_done(today),
+            areas=self.store.areas(),
+            mood=self.store.current_mood(now),
+            rest_day=self.store.is_rest_day(today),
+            now=now,
+            today=today,
+            assigned_this_week=self.store.assigned_ids(self.store.week_of(now)),
+        )
+        self.store.save_plan(today, plan.mode, plan.to_payload(), now)
+        rendered = render_day(plan, now, today)
+        self.store.record_surfaced(
+            [i.id for i in rendered.numbered if i.status == "table"], now, op
+        )
+        self.state.slice_items = [i.id for i in rendered.numbered]
+        self.state.slice_titles = {i.id: i.title for i in rendered.numbered}
+        self.state.slice_at = now
+        self.state.slice_filter = AskFilter()
+        self.state.slice_offset = 0
+        self.state.slice_is_plan = True
+        return [Reply(rendered.text, habit_buttons(plan.habits))]
 
     def _slice(self, flt: AskFilter, now: datetime, op: int, offset: int) -> list[Reply]:
         """Compose, render and remember one page of the table; "more" asks for the next."""
@@ -389,11 +473,7 @@ class Dispatcher:
         sl = compose_slice(items, now, today, flt, self.store.assigned_ids(week), offset)
         if offset and not sl.shown:
             return [Reply("That's everything that fits.")]
-        in_scope = [
-            i
-            for i in items
-            if i.project_active and (flt.project_slug is None or i.project_slug == flt.project_slug)
-        ]
+        in_scope = [i for i in items if i.project_active and flt.scopes(i)]
         doing_n = sum(1 for i in in_scope if i.status == "doing")
         open_n = len(in_scope)
         rendered = render_slice(sl, flt, now, today, doing_n, open_n, offset)
@@ -404,6 +484,7 @@ class Dispatcher:
         self.state.slice_at = now
         self.state.slice_filter = flt
         self.state.slice_offset = offset
+        self.state.slice_is_plan = False
         return [Reply(rendered.text)]
 
     # -- item references ----------------------------------------------------------------
@@ -621,6 +702,8 @@ class Dispatcher:
             if energy not in ENERGIES:
                 raise ValueError(energy)
             return [self._set_mood(energy, None, f"tap:{energy}", now)]
+        if verb == "habit":
+            return [self._habit_done(int(args[0]), now)]
 
         item = self.store.get_item(int(args[0]))
         if item is None:
@@ -658,6 +741,14 @@ class Dispatcher:
         if verb == "defer":
             return [self._defer(item, None, now, op)]
         raise ValueError(verb)
+
+    def _habit_done(self, habit_id: int, now: datetime) -> Reply:
+        habit = self.store.habit_by_id(habit_id)
+        if habit is None:
+            return Reply("That habit is no longer tracked.")
+        if self.store.log_habit(habit_id, local_date(now, self.store.tz), now):
+            return Reply(f"✓ {habit.title}, done for today.")
+        return Reply(f"{habit.title} is already done today.")
 
     def _field_menu(self, item: Item, fld: str) -> Reply:
         if fld == "project":
@@ -705,10 +796,22 @@ class Dispatcher:
         return Reply(f"#{item.id} → {shown}. Done.")
 
     def _project_list(self) -> str:
-        lines = ["Projects (slug · importance):"]
-        for p in self.store.projects():
-            tag = " · system" if p.is_system else ""
-            status = "" if p.status == "active" else f" · {p.status}"
-            kw = f" · {', '.join(p.keywords)}" if p.keywords else ""
-            lines.append(f"- {p.slug} · {p.importance}{tag}{status}{kw}")
+        lines = ["Projects by area (slug · importance):"]
+        projects = self.store.projects()
+        groups: list[tuple[str | None, str]] = [
+            (a.slug, f"{a.title} ({a.slug})" + (", daily" if a.kind == "daily" else ""))
+            for a in self.store.areas()
+        ]
+        groups.append((None, "No area"))
+        for area_slug, heading in groups:
+            members = [p for p in projects if p.area_slug == area_slug]
+            if not members:
+                continue
+            lines.append("")
+            lines.append(heading)
+            for p in members:
+                tag = " · system" if p.is_system else ""
+                status = "" if p.status == "active" else f" · {p.status}"
+                kw = f" · {', '.join(p.keywords)}" if p.keywords else ""
+                lines.append(f"- {p.slug} · {p.importance}{tag}{status}{kw}")
         return "\n".join(lines)

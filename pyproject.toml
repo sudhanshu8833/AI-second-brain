@@ -20,6 +20,7 @@ dev = [
 
 [project.scripts]
 second-brain = "second_brain.__main__:main"
+second-brain-todo = "second_brain.inbound:main"
 
 [build-system]
 requires = ["setuptools>=75"]

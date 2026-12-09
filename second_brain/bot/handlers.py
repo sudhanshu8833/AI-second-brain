@@ -22,7 +22,7 @@ from second_brain.core.render import Reply
 log = logging.getLogger(__name__)
 
 Ctx = ContextTypes.DEFAULT_TYPE
-COMMANDS = ("help", "start", "mood", "projects")
+COMMANDS = ("help", "start", "mood", "projects", "today")
 
 
 def _markup(reply: Reply) -> InlineKeyboardMarkup | None:

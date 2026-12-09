@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
-from second_brain.core.model import MOOD_ALLOWS, Energy, Item, Mood
+from second_brain.core.model import MOOD_ALLOWS, Energy, Habit, Item, Mood
+from second_brain.core.morning import DayPlan
 from second_brain.core.rank import AskFilter, Scored, Slice, explain
 from second_brain.core.timeutil import long_day
 
@@ -25,17 +26,22 @@ class Reply:
 HELP_TEXT = """\
 I hold your todos, projects and dreams and lay out the table. You pick; I never start anything.
 
+Today: your first "what's on my table" of the day (or /today) gives the day's plan: the daily
+  habits plus about 3 work tasks from at most 2 work areas. Some days are rest days.
+
 Dump: just type it. "renew the SSL cert before friday, 20 min"
   Optional markers: #project @deep|light|admin|social ~30m|~2h !p1..!p4
 Ask: "what's on my table", "30 min, low energy", "deep, 2h", "anything quick?",
-  "what's on for <project>", "show inbox". Reply with a number to start it; "more" for the next 5.
+  "what's on for <project>", "what's on in skills", "show inbox".
+  Reply with a number to start it; "more" for the next 5.
 Close: "done 41", "done the dentist thing", "done" (your current item).
   Also: "park 38", "drop 22", "defer 17 to next week", "undo" (last change, 10 min).
 Mood: "mood: light", "I'm fried", or /mood. Lasts 3 hours.
 Priorities: P1 now, P2 this week, P3 soon, P4 someday.
 
-/projects lists projects. To add or update, send /projects with one per line:
-  slug | Title | importance 1-5 | keyword, keyword
+Areas: income, investments, self (daily), skills. Each holds projects.
+/projects lists projects by area. To add or update, send /projects with one per line:
+  slug | Title | importance 1-5 | keyword, keyword | area
 /mood sets your energy with a tap. /help shows this."""
 
 NOT_YET_TEXT = {
@@ -64,7 +70,8 @@ def item_tags(item: Item, extra: list[str] | None = None) -> str:
 
 
 def item_line(number: int, item: Item, reasons: list[str]) -> str:
-    return f"{number}. #{item.id} {item.title} · {item_tags(item, reasons)}"
+    origin = [f"from {item.origin}"] if item.origin and f"from {item.origin}" not in reasons else []
+    return f"{number}. #{item.id} {item.title} · {item_tags(item, [*reasons, *origin])}"
 
 
 def filed_text(item: Item, low_confidence: bool, note: str | None = None) -> str:
@@ -99,7 +106,7 @@ def mood_label(energy: Energy) -> str:
 
 def slice_header(flt: AskFilter, today: date, doing_n: int, open_n: int, fit_n: int) -> str:
     if flt.mood_energy is None and flt.minutes_available is None:
-        scope = f" · {flt.project_slug}" if flt.project_slug else ""
+        scope = "".join(f" · {s}" for s in (flt.area_slug, flt.project_slug) if s)
         return (
             f"Table, {today.strftime('%a')} {today.day} {today.strftime('%b')}{scope}, "
             f"{doing_n} doing · {open_n} open"
@@ -109,6 +116,8 @@ def slice_header(flt: AskFilter, today: date, doing_n: int, open_n: int, fit_n: 
         parts.append(mood_label(flt.mood_energy))
     if flt.minutes_available is not None:
         parts.append(f"{flt.minutes_available} min")
+    if flt.area_slug:
+        parts.append(flt.area_slug)
     if flt.project_slug:
         parts.append(flt.project_slug)
     return f"{', '.join(parts)}. {fit_n} fit."
@@ -193,3 +202,51 @@ def mood_text(mood: Mood | None, tz_label: str) -> str:
 
 def mood_buttons() -> list[list[Button]]:
     return [[Button(e, f"mood:{e}") for e in ("deep", "light", "admin", "social")]]
+
+
+def habit_buttons(habits: list[Habit]) -> list[list[Button]]:
+    buttons = [Button(f"✓ {h.title}", f"habit:{h.id}") for h in habits]
+    return [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
+
+
+def render_day(plan: DayPlan, now: datetime, today: date) -> NumberedSlice:
+    """The day's plan. Plain and deterministic; numbered items can be picked like a slice."""
+    numbered: list[Item] = []
+    day = f"{today.strftime('%a')} {today.day} {today.strftime('%b')}"
+    label = {"rest": "rest day", "gentle": "slow start", "focus": "focus"}[plan.mode]
+    lines = [f"Today, {day} · {label}"]
+
+    def add(item: Item, reasons: list[str]) -> None:
+        numbered.append(item)
+        lines.append(" " + item_line(len(numbered), item, reasons))
+
+    if plan.mode == "rest":
+        lines += ["", "No work today: it is one of your 3 rest days this month. Rest is the plan."]
+    elif plan.mode == "gentle":
+        lines += ["", "Low energy, so a slow start: the daily basics and one small win."]
+    if plan.habits:
+        lines += ["", "Daily" + (", only if you feel like it" if plan.mode == "rest" else "")]
+        lines.extend(f" · {h.title}" for h in plan.habits)
+    elif plan.mode != "rest":
+        lines += ["", "Daily habits: all done today ✓"]
+    if plan.lifestyle:
+        lines += ["", "Self & lifestyle"]
+        for p in plan.lifestyle:
+            add(p.item, p.reasons)
+    if plan.tasks:
+        title = "One tiny win" if plan.mode == "gentle" else "Work"
+        if plan.work_areas:
+            title += f" · {', '.join(plan.work_areas)}"
+        lines += ["", title]
+        for p in plan.tasks:
+            add(p.item, p.reasons)
+    elif plan.mode == "focus":
+        lines += ["", 'No open work. Dump something, or "what\'s on my table" for everything.']
+    if plan.mode == "focus" and plan.why:
+        lines += ["", "Why: " + " ".join(plan.why)]
+    lines.append("")
+    tail = "Reply with a number to start it. " if numbered else ""
+    tail += "Tap a habit when it is done. " if plan.habits else ""
+    tail += '"what\'s on my table" shows everything.'
+    lines.append(tail)
+    return NumberedSlice(text="\n".join(lines), numbered=numbered)

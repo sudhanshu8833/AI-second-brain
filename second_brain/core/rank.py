@@ -41,6 +41,13 @@ class AskFilter:
     mood_energy: Energy | None = None
     minutes_available: int | None = None
     project_slug: str | None = None
+    area_slug: str | None = None
+
+    def scopes(self, item: Item) -> bool:
+        """Is `item` inside the project and area this filter is scoped to?"""
+        return (self.project_slug is None or item.project_slug == self.project_slug) and (
+            self.area_slug is None or item.area_slug == self.area_slug
+        )
 
 
 @dataclass(frozen=True)
@@ -136,11 +143,7 @@ def compose_slice(
     page one only.
     """
     open_items = [
-        i
-        for i in items
-        if i.status in ("table", "doing")
-        and i.project_active
-        and (flt.project_slug is None or i.project_slug == flt.project_slug)
+        i for i in items if i.status in ("table", "doing") and i.project_active and flt.scopes(i)
     ]
     doing = sorted(
         (i for i in open_items if i.status == "doing"),
