@@ -1,13 +1,16 @@
 """The one place that talks to Claude, plus the recorded-fixture parser used by tests.
 
-Claude is used for language understanding only: it turns a message into a ParsedMessage.
-Ranking, load and every number shown to the captain stay in code. Every call first passes
-the monthly budget gate and then books its cost in the spend ledger.
+Two kinds of call. `ClaudeParser` reads: it turns a message into a ParsedMessage (structured
+output, cheap model). `ClaudeVoice` speaks: it puts what code decided into words (free text,
+cheap model, or the deep one for coaching). Ranking, load, the plan, rest days and every number
+stay in code. Every call first passes the monthly budget gate and then books its cost in the
+spend ledger.
 """
 
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -15,15 +18,32 @@ import anthropic
 from anthropic import AsyncAnthropic
 from pydantic import ValidationError
 
-from second_brain.bot.budget import Budget
-from second_brain.core.budget import estimate_cost
+from second_brain.bot.budget import Budget, BudgetExhaustedError
+from second_brain.core.budget import Tier, estimate_cost
 from second_brain.core.parse import ParsedMessage, ParseResult, WireMessage
+from second_brain.core.voice import Speech, Utterance, clean_speech
 
-PARSE_MAX_TOKENS = 1024
+# Room for MAX_TASKS tasks (about 70 output tokens each) plus the model's own adaptive
+# thinking; a cut-off answer fails the schema and nothing gets filed. It is also the upper bound
+# the budget gate prices before each parse (under half a cent on the cheap model).
+PARSE_MAX_TOKENS = 8192
+PARSE_TIMEOUT_S = 30.0
+# Seconds before a voice call is abandoned and the reply falls back to plain text, and how
+# often it is retried. Telegram updates are handled one at a time, so a slow voice holds up the
+# next message: a failed voice costs only the wording (the plain text still goes out).
+VOICE_TIMEOUT_S: dict[Tier, float] = {"cheap": 30.0, "deep": 60.0}
+VOICE_RETRIES = 1
+# Server-side refusal fallback: on a policy decline the API re-runs the request on the model's
+# default fallback. On a model without one the request simply runs alone.
+VOICE_BETAS = ["server-side-fallback-2026-07-01"]
 
 
 class ParseError(RuntimeError):
     """Claude answered but gave no usable ParsedMessage (refusal, truncation)."""
+
+
+class VoiceError(RuntimeError):
+    """Claude answered but said nothing usable (refusal, truncation, empty text)."""
 
 
 class ClaudeParser:
@@ -58,12 +78,18 @@ class ClaudeParser:
                 messages=[{"role": "user", "content": user_turn}],
                 output_config={"effort": "low"},
                 output_format=WireMessage,
+                timeout=PARSE_TIMEOUT_S,
             )
         except ValidationError as exc:
             # The model ran and was billed, but the SDK raised before handing back usage.
             if self.budget is not None:
                 self.budget.record_estimate(self.model, "parse", estimate)
             raise ParseError(f"output did not match the schema: {exc}") from exc
+        except anthropic.APITimeoutError:
+            # A call that timed out may still have been billed: book the gate's upper bound.
+            if self.budget is not None:
+                self.budget.record_estimate(self.model, "parse", estimate)
+            raise
         usage = response.usage.model_dump(mode="json", exclude_none=True)
         if self.budget is not None:
             self.budget.record(self.model, "parse", usage)
@@ -75,8 +101,71 @@ class ClaudeParser:
         return ParseResult(parsed=parsed, usage=usage)
 
 
+class ClaudeVoice:
+    """Free-text speech for the brain, through the budget gate and the model tiers.
+
+    A deep utterance (coaching) falls back to the cheap model when the deep share of the month
+    is used up; when even the cheap model would pass the cap, BudgetExhaustedError reaches the
+    caller, which then answers the Phase 1 way, without Claude.
+    """
+
+    def __init__(
+        self, client: AsyncAnthropic, models: Mapping[Tier, str], budget: Budget | None = None
+    ) -> None:
+        self.client = client.with_options(max_retries=VOICE_RETRIES)
+        self.models = dict(models)
+        self.budget = budget
+
+    async def speak(self, utterance: Utterance) -> Speech:
+        tiers: list[Tier] = ["deep", "cheap"] if utterance.tier == "deep" else ["cheap"]
+        size = len(utterance.system) + len(utterance.brief)
+        for n, tier in enumerate(tiers):
+            model = self.models[tier]
+            estimate = estimate_cost(model, size, utterance.max_tokens)
+            if self.budget is not None:
+                try:
+                    self.budget.check(model, estimate, tier)
+                except BudgetExhaustedError:
+                    if n == len(tiers) - 1:
+                        raise
+                    continue
+            return await self._call(model, tier, utterance, estimate)
+        raise AssertionError("unreachable: the last tier either speaks or raises")
+
+    async def _call(self, model: str, tier: Tier, u: Utterance, estimate: float) -> Speech:
+        try:
+            response = await self.client.beta.messages.create(
+                model=model,
+                max_tokens=u.max_tokens,
+                system=[{"type": "text", "text": u.system, "cache_control": {"type": "ephemeral"}}],
+                messages=[{"role": "user", "content": u.brief}],
+                output_config={"effort": u.effort},
+                betas=VOICE_BETAS,
+                fallbacks="default",
+                timeout=VOICE_TIMEOUT_S[tier],
+            )
+        except anthropic.APITimeoutError:
+            # A call that timed out may still have been billed: book the gate's upper bound.
+            if self.budget is not None:
+                self.budget.record_estimate(model, u.purpose, estimate)
+            raise
+        usage = response.usage.model_dump(mode="json", exclude_none=True)
+        # A refusal fallback is billed at the serving model's price, which is response.model.
+        served = response.model or model
+        if self.budget is not None:
+            self.budget.record(served, u.purpose, usage)
+        if response.stop_reason != "end_turn":
+            raise VoiceError(f"stop_reason={response.stop_reason}")
+        text = clean_speech("".join(b.text for b in response.content if b.type == "text"))
+        if not text:
+            raise VoiceError("empty reply")
+        return Speech(text=text, model=served, usage=usage)
+
+
 # Errors a parse can end in that leave nothing changed and the message to be retried.
 PARSE_FAILURES = (anthropic.APIError, ParseError)
+# Errors a voice call can end in; the reply then falls back to the plain, code-written text.
+VOICE_FAILURES = (anthropic.APIError, VoiceError)
 
 
 def record_fixture(

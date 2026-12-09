@@ -11,14 +11,41 @@ from anthropic import AsyncAnthropic
 from telegram import Update
 from telegram.ext import Application
 
+from second_brain.bot.brain import Brain
 from second_brain.bot.budget import Budget
-from second_brain.bot.claude import ClaudeParser
+from second_brain.bot.claude import ClaudeParser, ClaudeVoice
 from second_brain.bot.dispatch import Dispatcher
 from second_brain.bot.handlers import register
-from second_brain.config import ConfigError, load_config
+from second_brain.config import Config, ConfigError, load_config
 from second_brain.jobs import register_jobs
 from second_brain.store.db import connect, migrate
 from second_brain.store.repo import Store
+
+
+def build_app(config: Config) -> Application:  # type: ignore[type-arg]
+    """The bot as it runs: the store, the budget, the parser, the brain and the handlers."""
+    conn = connect(config.db_path)
+    version = migrate(conn)
+    logging.getLogger(__name__).info("database %s at schema %d", config.db_path, version)
+    store = Store(conn, config.tz)
+
+    record = os.environ.get("SB_RECORD_FIXTURES")
+    budget = Budget(store, config.monthly_budget_usd)
+    client = AsyncAnthropic(api_key=config.anthropic_api_key)
+    parser = ClaudeParser(
+        client,
+        config.model_cheap,
+        budget=budget,
+        record_path=Path(record) if record else None,
+    )
+    voice = ClaudeVoice(client, {"cheap": config.model_cheap, "deep": config.model_deep}, budget)
+    brain = Brain(store, voice, cap_usd=config.monthly_budget_usd, name=config.captain_name)
+    dispatcher = Dispatcher(store, parser, brain=brain)
+
+    app = Application.builder().token(config.telegram_bot_token).build()
+    register(app, dispatcher, config.allowed_chat_id)
+    register_jobs(app, dispatcher)
+    return app
 
 
 def main() -> None:
@@ -32,26 +59,7 @@ def main() -> None:
     except ConfigError as exc:
         print(f"second-brain: {exc}", file=sys.stderr)
         sys.exit(2)
-
-    conn = connect(config.db_path)
-    version = migrate(conn)
-    logging.getLogger(__name__).info("database %s at schema %d", config.db_path, version)
-    store = Store(conn, config.tz)
-
-    record = os.environ.get("SB_RECORD_FIXTURES")
-    budget = Budget(store, config.monthly_budget_usd)
-    parser = ClaudeParser(
-        AsyncAnthropic(api_key=config.anthropic_api_key),
-        config.model_cheap,
-        budget=budget,
-        record_path=Path(record) if record else None,
-    )
-    dispatcher = Dispatcher(store, parser)
-
-    app = Application.builder().token(config.telegram_bot_token).build()
-    register(app, dispatcher, config.allowed_chat_id)
-    register_jobs(app, dispatcher)
-    app.run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
+    build_app(config).run_polling(allowed_updates=[Update.MESSAGE, Update.CALLBACK_QUERY])
 
 
 if __name__ == "__main__":

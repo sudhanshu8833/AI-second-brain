@@ -42,6 +42,29 @@ async def ask(bot: Dispatcher, text: str) -> Reply:
     return reply
 
 
+async def test_a_day_with_only_a_lifestyle_pick_says_no_work_fits(
+    day_bot: Dispatcher, store: Store
+) -> None:
+    add(store, "Buy a winter jacket", "style")
+    store.save_rest_days("2026-11", [date(2026, 11, 20)], NOW)  # not today
+    lines = (await ask(day_bot, "what's on my table")).text.splitlines()
+    assert " 1. #1 Buy a winter jacket · style · light · 30m · P3" in lines
+    assert "No work fits today." in lines
+    assert not any("Nothing on your list fits" in line for line in lines)
+
+
+async def test_a_task_with_no_area_is_named_in_the_work_heading(
+    day_bot: Dispatcher, store: Store
+) -> None:
+    add(store, "Send the agency proposal", "agency", priority=1)  # 1 income
+    add(store, "Renew passport", "life-admin", priority=2)  # 2 no area: takes a work slot
+    store.save_rest_days("2026-11", [date(2026, 11, 20)], NOW)  # not today
+    lines = (await ask(day_bot, "what's on my table")).text.splitlines()
+    heading = lines.index("Work · income, life-admin")
+    assert lines[heading + 1].startswith(" 1. #1 Send the agency proposal")
+    assert lines[heading + 2].startswith(" 2. #2 Renew passport · life-admin")
+
+
 async def test_first_plain_ask_of_the_day_is_the_plan(day_bot: Dispatcher, store: Store) -> None:
     seed(store)
     day_bot.rng.seed(1)
@@ -74,11 +97,11 @@ async def test_more_after_the_plan_shows_the_whole_table(day_bot: Dispatcher, st
 
 
 async def test_habit_taps_log_once_and_leave_the_plan(day_bot: Dispatcher, store: Store) -> None:
-    [done] = day_bot.handle_tap("habit:1")
+    [done] = await day_bot.handle_tap("habit:1")
     assert done.text == "✓ Workout, done for today."
-    [again] = day_bot.handle_tap("habit:1")
+    [again] = await day_bot.handle_tap("habit:1")
     assert again.text == "Workout is already done today."
-    [plan] = day_bot.command("today", "")
+    [plan] = await day_bot.command("today", "")
     assert " · Workout" not in plan.text and " · Step count" in plan.text
 
 
@@ -92,7 +115,7 @@ async def test_rest_day_is_revealed_that_morning(
     assert "one of your 3 rest days this month" in reply.text
     assert "Send the agency proposal" not in reply.text
     clock.advance(days=1)
-    [tomorrow] = day_bot.command("today", "")
+    [tomorrow] = await day_bot.command("today", "")
     assert "· focus" in tomorrow.text.splitlines()[0]
 
 
@@ -122,7 +145,9 @@ async def test_ask_scoped_to_an_area(bot: Dispatcher, store: Store) -> None:
 async def test_projects_command_takes_an_area_and_lists_by_area(
     bot: Dispatcher, store: Store
 ) -> None:
-    [reply] = bot.command("projects", "chess | Chess | 2 | openings | skills\nx | X | 2 | | moon")
+    [reply] = await bot.command(
+        "projects", "chess | Chess | 2 | openings | skills\nx | X | 2 | | moon"
+    )
     assert reply.text.startswith("Added chess.")
     assert "x: area must be one of income, investments, self, skills" in reply.text
     chess = store.project_by_slug("chess")

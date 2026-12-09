@@ -2,16 +2,20 @@ from __future__ import annotations
 
 import random
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from second_brain.bot.claude import FixtureParser
+from second_brain.bot.brain import Brain
+from second_brain.bot.budget import BudgetExhaustedError
+from second_brain.bot.claude import FixtureParser, VoiceError
 from second_brain.bot.dispatch import Dispatcher
 from second_brain.core.model import Energy, Item, Status
+from second_brain.core.voice import Purpose, Speech, Utterance
 from second_brain.store.db import connect, migrate
 from second_brain.store.repo import Store
 
@@ -88,7 +92,9 @@ def parser() -> FixtureParser:
     return FixtureParser(FIXTURES)
 
 
-def _dispatcher(store: Store, parser: FixtureParser, clock: Clock) -> Dispatcher:
+def _dispatcher(
+    store: Store, parser: FixtureParser, clock: Clock, brain: Brain | None = None
+) -> Dispatcher:
     for slug, title, importance, kw in [
         ("shankhanadha", "Shankhanadha platform", 5, ["ssl", "otp", "pooling"]),
         ("coinova", "Coinova site", 3, ["landing"]),
@@ -96,7 +102,49 @@ def _dispatcher(store: Store, parser: FixtureParser, clock: Clock) -> Dispatcher
         ("hft-prep", "HFT prep", 4, ["c++", "lock-free"]),
     ]:
         store.upsert_project(slug, title, importance, kw, NOW)
-    return Dispatcher(store, parser, clock=clock, rng=random.Random(7))
+    return Dispatcher(store, parser, clock=clock, rng=random.Random(7), brain=brain)
+
+
+VOICED: dict[Purpose, str] = {
+    "talk": "Talk reply.",
+    "morning": "Morning! Two things today.",
+    "coach": "That sounds heavy. How did you sleep?",
+}
+
+
+@dataclass
+class FakeVoice:
+    """Says a canned line per purpose and keeps every utterance it was asked to speak."""
+
+    fail: Literal["budget", "error"] | None = None
+    heard: list[Utterance] = field(default_factory=list)
+
+    async def speak(self, utterance: Utterance) -> Speech:
+        self.heard.append(utterance)
+        if self.fail == "budget":
+            raise BudgetExhaustedError("spent $20.00 of $20.00 this month")
+        if self.fail == "error":
+            raise VoiceError("stop_reason=refusal")
+        return Speech(VOICED[utterance.purpose], "fake-model", {})
+
+    @property
+    def last(self) -> Utterance:
+        return self.heard[-1]
+
+    def last_purpose(self) -> str:
+        return self.heard[-1].purpose
+
+
+@pytest.fixture
+def voice() -> FakeVoice:
+    return FakeVoice()
+
+
+@pytest.fixture
+def alive(store: Store, parser: FixtureParser, clock: Clock, voice: FakeVoice) -> Dispatcher:
+    """A bot with the brain, on a fresh day: talk is answered and the plan is voiced."""
+    brain = Brain(store, voice, cap_usd=20.0, name="Sid")
+    return _dispatcher(store, parser, clock, brain)
 
 
 @pytest.fixture

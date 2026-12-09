@@ -8,13 +8,20 @@ from anthropic.lib._parse._transform import transform_schema
 from pydantic import TypeAdapter
 
 from second_brain.core.parse import (
+    MAX_TASKS,
+    RECENT_CHARS,
     ParseContext,
     ParsedMessage,
+    RecentLine,
     SliceLine,
+    TaskSpec,
     WireMessage,
+    WireTask,
     build_user_turn,
+    clip,
 )
 from tests.conftest import NOW
+from tests.wire import wire, wire_task
 
 # The live API compiles the output schema into a grammar and answers HTTP 400 "Schema is too
 # complex" past its limits (24 optional and 16 union-typed parameters, plus an internal grammar
@@ -54,64 +61,56 @@ def test_wire_schema_has_no_optional_or_union_fields() -> None:
 
 def test_wire_schema_carries_every_parsed_field() -> None:
     assert set(WireMessage.model_fields) == set(ParsedMessage.model_fields)
+    assert set(WireTask.model_fields) == set(TaskSpec.model_fields)
 
 
 def test_wire_sentinels_become_none() -> None:
-    wire = WireMessage(
-        intent="ask",
-        title="",
-        project_slug="",
-        alternative_project_slugs=[],
-        bucket_slug="",
-        bucket_kind="",
-        energy="",
-        estimate_min=0,
-        priority=0,
-        soft_deadline="",
-        confidence=1.0,
-        minutes_available=0,
-        mood_energy="",
-        project_filter="",
-        area_filter="",
-        item_refs=[],
-        edits=[],
-        defer_to="",
-        assign_item_refs=[],
-    )
-    assert wire.to_parsed() == ParsedMessage(intent="ask")
+    assert wire(intent="ask", tasks=[]).to_parsed() == ParsedMessage(intent="ask")
+    [task] = wire(tasks=[wire_task(project_slug="", energy="", estimate_min=0)]).to_parsed().tasks
+    assert (task.project_slug, task.energy, task.estimate_min) == (None, None, None)
 
 
 def test_wire_values_are_validated_in_code() -> None:
-    wire = WireMessage(
-        intent="dump",
-        title=" Renew SSL cert ",
-        project_slug="#Shankhanadha",
-        alternative_project_slugs=["coinova", "", "a", "b"],
-        bucket_slug="",
-        bucket_kind="",
-        energy="admin",
-        estimate_min=20,
-        priority=7,
-        soft_deadline="2026-11-13",
-        confidence=1.7,
+    parsed = wire(
+        tasks=[
+            wire_task(
+                title=" Renew SSL cert ",
+                project_slug="#Shankhanadha",
+                alternative_project_slugs=["coinova", "", "a", "b"],
+                estimate_min=20,
+                priority=7,
+                soft_deadline="2026-11-13",
+                confidence=1.7,
+            )
+        ],
         minutes_available=-5,
         mood_energy="light",
-        project_filter="",
         area_filter="Income",
-        item_refs=[],
-        edits=[],
+        struggle="low",
         defer_to="next friday",
-        assign_item_refs=[],
-    )
-    parsed = wire.to_parsed()
-    assert parsed.title == "Renew SSL cert"
-    assert parsed.project_slug == "shankhanadha"
-    assert parsed.alternative_project_slugs == ["coinova"]
-    assert (parsed.estimate_min, parsed.priority, parsed.confidence) == (30, None, 1.0)
-    assert parsed.soft_deadline == date(2026, 11, 13)
+    ).to_parsed()
+    [task] = parsed.tasks
+    assert task.title == "Renew SSL cert"
+    assert task.project_slug == "shankhanadha"
+    assert task.alternative_project_slugs == ["coinova"]
+    assert (task.estimate_min, task.priority, task.confidence) == (30, None, 1.0)
+    assert task.soft_deadline == date(2026, 11, 13)
     assert parsed.defer_to is None
     assert parsed.minutes_available is None
     assert parsed.area_filter == "income"
+    assert parsed.struggle == "low"
+
+
+def test_a_dump_with_nothing_to_file_is_talk() -> None:
+    """ "Dump a few tasks" names no task: there is nothing to file, so it is talk."""
+    parsed = wire(tasks=[wire_task(title="  ")]).to_parsed()
+    assert parsed == ParsedMessage(intent="talk")
+
+
+def test_tasks_belong_to_dumps_and_are_capped() -> None:
+    many = [wire_task(title=f"Task {n}") for n in range(MAX_TASKS + 3)]
+    assert len(wire(tasks=many).to_parsed().tasks) == MAX_TASKS
+    assert wire(intent="ask", tasks=many).to_parsed().tasks == []
 
 
 def test_user_turn_carries_the_volatile_context() -> None:
@@ -128,3 +127,24 @@ def test_user_turn_carries_the_volatile_context() -> None:
         "  1. #41 Renew SSL cert",
         'message: "done 1"',
     ]
+
+
+def test_user_turn_carries_the_recent_conversation_clipped() -> None:
+    ctx = ParseContext(
+        now=NOW,
+        recent=[
+            RecentLine("captain", NOW, "Dump something"),
+            RecentLine("you", NOW, "Filed #1 in inbox · light · 30m · P3 " + "x" * 400),
+        ],
+    )
+    lines = build_user_turn("What it means?", ctx, "Asia/Kolkata").splitlines()
+    assert lines[1] == "recent conversation, oldest first (you = the second brain):"
+    assert lines[2] == '  captain: "Dump something"'
+    assert lines[3].startswith('  you: "Filed #1 in inbox') and lines[3].endswith('…"')
+    assert len(lines[3]) < RECENT_CHARS + 20
+    assert lines[4] == 'message: "What it means?"'
+
+
+def test_clip_cuts_on_a_word() -> None:
+    assert clip("one two  three", 50) == "one two three"
+    assert clip("alpha beta gamma delta", 12) == "alpha beta…"

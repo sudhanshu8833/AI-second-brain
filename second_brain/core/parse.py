@@ -1,4 +1,8 @@
-"""The parse contract (plan section 4.4): one inbound message in, one ParsedMessage out.
+"""The parse contract: one inbound message in, one ParsedMessage out.
+
+Every message is classified before anything is filed: one or more tasks to file (`dump`), a
+question or command about the table (`ask`, `start`, `undo`, `retract`, ...), or the captain
+simply talking (`talk`). Talk is answered, never filed.
 
 This module only defines the schema and builds the prompt. The Claude call and the recorded
 fixtures live in `second_brain.bot.claude`, behind the `Parser` protocol.
@@ -39,10 +43,19 @@ Intent = Literal[
     "edit",
     "search",
     "undo",
+    "retract",
     "help",
-    "chitchat",
+    "talk",
 ]
 EnergyTag = Literal["deep", "light", "admin", "social"]
+# How the captain is struggling, when he says so: it picks the coach's opening.
+Struggle = Literal["low", "stuck", "overwhelmed"]
+
+# One message files at most this many tasks (the receipt says so when it hits the cap); past
+# it, a message is more likely a paste than a dump.
+MAX_TASKS = 20
+# Each line of the recent conversation shown to the parser is cut to this many characters.
+RECENT_CHARS = 200
 
 
 class ItemRef(BaseModel):
@@ -60,29 +73,33 @@ class EditPair(BaseModel):
     value: str
 
 
-class ParsedMessage(BaseModel):
-    intent: Intent
-    # dump
-    title: str | None = Field(default=None, description="Short imperative title for a dump")
-    project_slug: str | None = Field(default=None, description="Best project slug for a dump")
-    alternative_project_slugs: list[str] = Field(
-        default_factory=list, description="Up to 2 other plausible project slugs, best first"
-    )
-    bucket_slug: str | None = Field(
-        default=None, description="Set instead of a project when the dump is a dream or aspiration"
-    )
+class TaskSpec(BaseModel):
+    """One thing to file from a dump: a task, or a dream when `bucket_slug` is set."""
+
+    title: str
+    project_slug: str | None = None
+    alternative_project_slugs: list[str] = Field(default_factory=list)
+    bucket_slug: str | None = None
     bucket_kind: Literal["aspiration", "dream"] | None = None
     energy: EnergyTag | None = None
     estimate_min: Literal[15, 30, 60, 120, 240] | None = None
     priority: Literal[1, 2, 3, 4] | None = None
     soft_deadline: date | None = None
-    confidence: float = Field(default=1.0, description="0..1, confidence in the filing as a whole")
+    confidence: float = 1.0
+
+
+class ParsedMessage(BaseModel):
+    intent: Intent
+    # dump: one entry per thing to file, in the captain's order
+    tasks: list[TaskSpec] = Field(default_factory=list)
     # ask / mood
     minutes_available: int | None = None
     mood_energy: EnergyTag | None = None
     project_filter: str | None = None
     area_filter: str | None = None
-    # start / close / park / drop / defer / edit
+    # any intent: the captain says he is low, stuck or overwhelmed
+    struggle: Struggle | None = None
+    # start / close / park / drop / defer / edit / retract
     item_refs: list[ItemRef] = Field(default_factory=list)
     edits: list[EditPair] = Field(default_factory=list)
     defer_to: date | None = None
@@ -112,10 +129,9 @@ class WireEdit(BaseModel):
     value: str
 
 
-class WireMessage(BaseModel):
-    """ParsedMessage as Claude writes it. Unused fields are "", 0 or []."""
+class WireTask(BaseModel):
+    """TaskSpec as Claude writes it. Unused fields are "", 0 or []."""
 
-    intent: Intent
     title: str
     project_slug: str
     alternative_project_slugs: list[str]
@@ -126,20 +142,13 @@ class WireMessage(BaseModel):
     priority: int
     soft_deadline: str
     confidence: float
-    minutes_available: int
-    mood_energy: WireEnergy
-    project_filter: str
-    area_filter: str
-    item_refs: list[WireItemRef]
-    edits: list[WireEdit]
-    defer_to: str
-    assign_item_refs: list[WireItemRef]
 
-    def to_parsed(self) -> ParsedMessage:
-        """Map the sentinels to None and drop values the schema could not constrain."""
-        return ParsedMessage(
-            intent=self.intent,
-            title=_text(self.title),
+    def to_spec(self) -> TaskSpec | None:
+        title = self.title.strip()
+        if not title:
+            return None
+        return TaskSpec(
+            title=title,
             project_slug=_slug(self.project_slug),
             alternative_project_slugs=[
                 s for s in (_slug(a) for a in self.alternative_project_slugs[:2]) if s
@@ -151,10 +160,41 @@ class WireMessage(BaseModel):
             priority=_priority(self.priority),
             soft_deadline=_date(self.soft_deadline),
             confidence=max(0.0, min(1.0, self.confidence)),
+        )
+
+
+class WireMessage(BaseModel):
+    """ParsedMessage as Claude writes it. Unused fields are "", 0 or []."""
+
+    intent: Intent
+    tasks: list[WireTask]
+    minutes_available: int
+    mood_energy: WireEnergy
+    project_filter: str
+    area_filter: str
+    struggle: Literal["", "low", "stuck", "overwhelmed"]
+    item_refs: list[WireItemRef]
+    edits: list[WireEdit]
+    defer_to: str
+    assign_item_refs: list[WireItemRef]
+
+    def to_parsed(self) -> ParsedMessage:
+        """Map the sentinels to None and drop values the schema could not constrain.
+
+        A dump with nothing nameable in it is talk: there is nothing to file.
+        """
+        tasks = [t for t in (w.to_spec() for w in self.tasks[:MAX_TASKS]) if t is not None]
+        intent: Intent = self.intent
+        if intent == "dump" and not tasks:
+            intent = "talk"
+        return ParsedMessage(
+            intent=intent,
+            tasks=tasks if intent == "dump" else [],
             minutes_available=self.minutes_available if self.minutes_available > 0 else None,
             mood_energy=self.mood_energy or None,
             project_filter=_slug(self.project_filter),
             area_filter=_slug(self.area_filter),
+            struggle=self.struggle or None,
             item_refs=[ItemRef(kind=r.kind, value=r.value) for r in self.item_refs],
             edits=[EditPair(field=e.field, value=e.value) for e in self.edits],
             defer_to=_date(self.defer_to),
@@ -196,6 +236,15 @@ class SliceLine:
 
 
 @dataclass(frozen=True)
+class RecentLine:
+    """One message of the conversation so far, as the parser and the voice see it."""
+
+    who: Literal["captain", "you"]
+    at: datetime
+    text: str
+
+
+@dataclass(frozen=True)
 class ParseContext:
     """The volatile part of the prompt: goes in the user turn, never in the cached system prompt."""
 
@@ -203,6 +252,7 @@ class ParseContext:
     mood: Mood | None = None
     last_slice: Sequence[SliceLine] = field(default_factory=tuple)
     current_item: SliceLine | None = None
+    recent: Sequence[RecentLine] = field(default_factory=tuple)
 
 
 @dataclass(frozen=True)
@@ -216,27 +266,48 @@ class Parser(Protocol):
 
 
 _INTENTS = """\
-- dump: a new thing to do, an idea, or a dream. Fill title, project_slug, energy, estimate_min,
-  priority, soft_deadline, confidence, and alternative_project_slugs when unsure of the project.
+- dump: one or more concrete things he needs to do or remember, or a dream. Put each one in
+  `tasks` (title, project_slug, energy, estimate_min, priority, soft_deadline, confidence, and
+  alternative_project_slugs when unsure of the project). Several things in one message, one per
+  line or joined by commas, "and" or "also", are several tasks, in his order.
   A dream or long-horizon aspiration ("someday: live in lisbon") sets bucket_slug (a new
   kebab-case slug, or an existing bucket's) and bucket_kind, and no project_slug.
-- ask: what to do now. "what's on my table", "30 min, low energy", "deep work, 2 hours",
-  "anything quick?" (minutes_available 15), "what's on for <project>" (project_filter),
-  "what's on in skills" or "anything for investments?" (area_filter, an area slug),
-  "show inbox" (project_filter "inbox"). Set mood_energy and minutes_available when stated.
+  NOT a dump: talk about adding tasks that names none ("dump a few tasks", "dump something",
+  "let me add some stuff", "I have a few things for you", "add a task"), and your own words
+  echoed back to you. Those are talk.
+- ask: what to do now. "what's on my table", "what are the tasks remaining?", "30 min, low
+  energy", "deep work, 2 hours", "anything quick?" (minutes_available 15), "what's on for
+  <project>" (project_filter), "what's on in skills" or "anything for investments?"
+  (area_filter, an area slug), "show inbox" (project_filter "inbox"), "what's next?".
+  Set minutes_available when he gives a time window.
 - start: begin an item: "start 41", "pick 2", "doing the SSL one".
 - close: an item is done: "done 41", "done the dentist thing", "done" alone (item_refs empty).
 - park: put a started item back on the table: "park 38", "park".
 - drop: never doing it: "drop 22".
 - defer: push it later: "defer 17 to next week" (defer_to = that Monday), "defer 17 to the 20th".
-- mood: a state with no request: "mood: light", "I'm fried", "feeling sharp".
+- mood: how he feels or his energy, with no request: "mood: light", "I'm fried", "feeling sharp".
+- undo: revert the last change: "undo", "undo that", "oops, revert that".
+- retract: he says something he sent should not have been filed: "this is not a task", "that
+  was just a message", "don't file that", "I was just talking". item_refs only when he names
+  the item ("#7 isn't a task"); otherwise empty, meaning the last thing filed.
+- help: how to use the bot: "how does this work", "what can you do", "commands?". Asking for
+  help with how he feels ("I'm low, help me") is not help: it is mood or talk, with a struggle.
+- talk: him talking to you rather than filing or commanding: greetings, thanks, reactions,
+  questions ("what does it mean?", "why these?", "what's my state?", "what have I spent this
+  month?", "2+2?"), feelings and venting, and talk about adding tasks.
 - weekly, assign, edit, search: weekly report; naming this week's items; changing an item's
   fields by text ("41 is deep not admin"); finding items ("what did I say about the dentist").
-- undo: revert the last change. help: how to use this. chitchat: anything else.
+
+Task or talk: a concrete thing he could do or must remember is a dump; talk about the
+conversation, about you, or about himself is talk. Use the recent conversation to tell: a reply
+to your question or a reaction to your last message is talk, not a new task. That holds when his
+answer names something on his plate: asked what is weighing on him, "the proposal mostly, it's
+due friday and I haven't started" is talk. When you invited him to send tasks, what he sends is a
+dump, and a new thing he asks you to note ("oh and remind me to call mom") is a dump anywhere.
 """
 
 _RULES = """\
-Filing rules for a dump:
+Filing rules for each task in a dump:
 1. Explicit markers win and are handled by code: #project @energy ~2h !p1. Still fill the fields.
 2. Project: match project keywords and titles, then pick among the active projects below.
    If nothing fits, use "inbox". Chores with no project go to "life-admin".
@@ -244,13 +315,23 @@ Filing rules for a dump:
    social; pay/book/renew/file/submit lean admin; sketch/read/tidy/try/review lean light.
 4. Estimate: a bucket of 15, 30, 60, 120 or 240 minutes, rounded up; 30 if there is no clue.
 5. Priority: 1 now/today/urgent or a deadline within 2 days; 2 "this week" or a deadline within
-   the week; 4 "someday", "maybe", "idea"; otherwise null (the code applies 3).
+   the week; 4 "someday", "maybe", "idea"; otherwise 0 (the code applies 3).
 6. Soft deadline: resolve any date phrase ("friday", "end of month", "before the 15th") to an
    ISO date in the captain's time zone, from the "now" line. "before friday" means friday.
-7. confidence below 0.8 when the project is a guess between several, or the title is unclear.
+7. Title: a short imperative in his words ("Renew passport"), never the whole message.
+8. confidence is about the project only: below 0.8 when it is a guess between several. A project
+   he names in the line ("(forex)", "for the agency") is sure, however short the title.
+
+Mood, in any intent: set mood_energy when he states his energy or clearly implies it ("slept 4
+hours" or "ugh, wrecked" is light; "feeling sharp" or "fresh today" is deep).
+
+Struggle, in any intent: "low" when he says he feels low, down, sad or drained; "stuck" when he
+is wasting time, procrastinating or can't start; "overwhelmed" when there is too much at once or
+he is anxious about it. Tiredness or a bad night alone ("slept 4 hours, what's on?", "30 min, low
+energy") is a light mood_energy, not a struggle. Otherwise "".
 
 Output: fill every field. A field that does not apply is "" (text), 0 (numbers) or [] (lists);
-confidence is 1 when it does not apply.
+tasks is [] unless the intent is dump; confidence is 1 when it does not apply.
 
 Item references: "#41" or a bare number larger than the last list is an id; a number that
 matches the last list shown is a list_number; words are a title; "that"/"it" is that.
@@ -268,38 +349,52 @@ def build_system_prompt(
     Today's date and anything per-message stay out of here so the cache keeps hitting.
     """
     energy_lines = "\n".join(f"- {tag}: {', '.join(ENERGY_SYNONYMS[tag])}" for tag in ENERGIES)
+    bucket_lines = "\n".join(f"- {slug}: {title}" for slug, title in sorted(buckets)) or "- none"
+    return (
+        "You read each message the captain sends to his second brain over Telegram and classify "
+        "it into the output schema. You never reply to him and never decide anything for him: "
+        "code acts on your reading, and another voice writes the replies. First decide what "
+        "kind of message it is: one or more tasks to file, a question or command, or him "
+        "talking to you. Never file talk as a task.\n\n"
+        f"Intents:\n{_INTENTS}\n"
+        f"Energy tags and what the captain says for each:\n{energy_lines}\n\n"
+        f"Active projects by focus area (slug: title):\n{project_lines(projects, areas)}\n\n"
+        f"Buckets (dreams and aspirations):\n{bucket_lines}\n\n"
+        f"{_RULES}"
+    )
 
-    def project_line(p: Project) -> str:
+
+def project_lines(projects: Sequence[Project], areas: Sequence[Area]) -> str:
+    """Active projects grouped under their focus areas, then the ones with no area."""
+
+    def line(p: Project) -> str:
         kw = f" (keywords: {', '.join(p.keywords)})" if p.keywords else ""
         return f"- {p.slug}: {p.title}{kw}"
 
     active = sorted((p for p in projects if p.status == "active"), key=lambda p: p.slug)
     groups: list[str] = []
     for area in areas:
-        members = [project_line(p) for p in active if p.area_slug == area.slug]
+        members = [line(p) for p in active if p.area_slug == area.slug]
         if members:
             groups.append(f"Area {area.slug} ({area.title}):\n" + "\n".join(members))
     known = {a.slug for a in areas}
-    loose = [project_line(p) for p in active if p.area_slug not in known]
+    loose = [line(p) for p in active if p.area_slug not in known]
     if loose:
         groups.append(("No area:\n" if groups else "") + "\n".join(loose))
-    project_lines = "\n".join(groups)
-    bucket_lines = "\n".join(f"- {slug}: {title}" for slug, title in sorted(buckets)) or "- none"
-    return (
-        "You file and retrieve items for one person, the captain, who talks to you over "
-        "Telegram. You never decide for them and never start anything on your own: you only "
-        "classify each message into the output schema. Code does the ranking and "
-        "the replies.\n\n"
-        f"Intents:\n{_INTENTS}\n"
-        f"Energy tags and what the captain says for each:\n{energy_lines}\n\n"
-        f"Active projects by focus area (slug: title):\n{project_lines}\n\n"
-        f"Buckets (dreams and aspirations):\n{bucket_lines}\n\n"
-        f"{_RULES}"
-    )
+    return "\n".join(groups)
+
+
+def clip(text: str, limit: int) -> str:
+    """One line, at most `limit` characters, cut on a word with an ellipsis."""
+    flat = " ".join(text.split())
+    if len(flat) <= limit:
+        return flat
+    cut = flat[: limit - 1].rsplit(" ", 1)[0] or flat[: limit - 1]
+    return cut + "…"
 
 
 def build_user_turn(text: str, ctx: ParseContext, tz_name: str) -> str:
-    """The volatile part, kept short: now, mood, the last list shown, then the message."""
+    """The volatile part, kept short: now, mood, the last list, recent talk, then the message."""
     local = ctx.now.astimezone(ZoneInfo(tz_name))
     lines = [f"now: {local.isoformat(timespec='minutes')} {local.strftime('%A')}"]
     if ctx.mood is not None:
@@ -312,5 +407,11 @@ def build_user_turn(text: str, ctx: ParseContext, tz_name: str) -> str:
     if ctx.last_slice:
         lines.append("last list shown:")
         lines.extend(f"  {s.number}. #{s.item_id} {s.title}" for s in ctx.last_slice)
+    if ctx.recent:
+        lines.append("recent conversation, oldest first (you = the second brain):")
+        lines.extend(
+            f"  {r.who}: {json.dumps(clip(r.text, RECENT_CHARS), ensure_ascii=False)}"
+            for r in ctx.recent
+        )
     lines.append(f"message: {json.dumps(text, ensure_ascii=False)}")
     return "\n".join(lines)
