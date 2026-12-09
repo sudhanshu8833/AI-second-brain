@@ -21,6 +21,8 @@ SAMPLE_RATE = "16000"
 # Decoding and transcribing a note this long takes seconds on a laptop; the limit is a guard
 # against a runaway process, not a quality choice.
 TIMEOUT_S = 180.0
+# What whisper "hears" in silence; as the whole transcript it means nobody said anything.
+SILENCE_HALLUCINATIONS = {"you", "thanks for watching"}
 
 
 class TranscribeError(RuntimeError):
@@ -90,11 +92,12 @@ async def _run(argv: list[str], name: str) -> str:
 
 def clean(raw: str) -> str:
     """Collapse whisper's line-wrapped output to one line and drop its non-speech markers,
-    such as "[BLANK_AUDIO]" or "(music)", which mean nobody said anything."""
+    such as "[BLANK_AUDIO]" or "(music)", and its stock phrases for silence."""
     words: list[str] = []
     for line in raw.splitlines():
         stripped = line.strip()
         if not stripped or (stripped[0] in "[(" and stripped[-1] in "])"):
             continue
         words.append(stripped)
-    return " ".join(words)
+    text = " ".join(words)
+    return "" if text.lower().strip(" .!,") in SILENCE_HALLUCINATIONS else text

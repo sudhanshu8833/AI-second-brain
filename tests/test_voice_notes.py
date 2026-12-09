@@ -250,6 +250,8 @@ def test_whisper_output_is_one_line_without_non_speech_markers() -> None:
     assert clean(" Hello there,\n and more.\n") == "Hello there, and more."
     assert clean(" [BLANK_AUDIO]\n") == ""
     assert clean("(music)\n [ Silence ]\n") == ""
+    assert clean(" you\n") == ""  # what whisper makes of pure silence
+    assert clean(" Thank you for the update.\n") == "Thank you for the update."
 
 
 # -- config ------------------------------------------------------------------------------------
