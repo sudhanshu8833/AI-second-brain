@@ -16,6 +16,7 @@ from second_brain.bot.budget import Budget
 from second_brain.bot.claude import ClaudeParser, ClaudeVoice
 from second_brain.bot.dispatch import Dispatcher
 from second_brain.bot.handlers import register
+from second_brain.bot.transcribe import WhisperCpp
 from second_brain.config import Config, ConfigError, load_config
 from second_brain.jobs import register_jobs
 from second_brain.store.db import connect, migrate
@@ -43,7 +44,14 @@ def build_app(config: Config) -> Application:  # type: ignore[type-arg]
     dispatcher = Dispatcher(store, parser, brain=brain)
 
     app = Application.builder().token(config.telegram_bot_token).build()
-    register(app, dispatcher, config.allowed_chat_id)
+    transcriber = WhisperCpp(config.whisper_bin, config.whisper_model)
+    register(
+        app,
+        dispatcher,
+        config.allowed_chat_id,
+        transcriber=transcriber,
+        voice_max_seconds=config.voice_max_seconds,
+    )
     register_jobs(app, dispatcher)
     return app
 
