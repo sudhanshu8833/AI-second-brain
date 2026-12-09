@@ -319,8 +319,10 @@ Filing rules for each task in a dump:
 6. Soft deadline: resolve any date phrase ("friday", "end of month", "before the 15th") to an
    ISO date in the captain's time zone, from the "now" line. "before friday" means friday.
 7. Title: a short imperative in his words ("Renew passport"), never the whole message.
-8. confidence is about the project only: below 0.8 when it is a guess between several. A project
-   he names in the line ("(forex)", "for the agency") is sure, however short the title.
+8. confidence is about the project only: below 0.8 when it is a guess between several, or when
+   nothing clearly fits and it goes to the inbox. A project he names in the line by its title
+   ("(forex)", "the agency proposal") is sure, 1, however short the title and whatever other
+   project's keyword appears.
 
 Mood, in any intent: set mood_energy when he states his energy or clearly implies it ("slept 4
 hours" or "ugh, wrecked" is light; "feeling sharp" or "fresh today" is deep).

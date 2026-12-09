@@ -665,7 +665,8 @@ class Dispatcher:
         if not shown:
             payload["shown"] = False
         self.store.save_plan(today, plan.mode, payload, now)
-        rendered = render_day(plan, now, today)
+        open_n = sum(1 for i in self.store.open_items() if i.project_active)
+        rendered = render_day(plan, now, today, open_n)
         if not shown:
             return rendered
         self.store.record_surfaced(
@@ -820,7 +821,8 @@ class Dispatcher:
         plain = Reply(f"Took {names} off your list. Undo if it was a task after all.", undo)
         action = (
             f"Code just took {names} off his list: he says it was not a task, so the filing "
-            "was a mistake. An Undo button sits under your reply."
+            "was a mistake. The message you are writing carries an Undo button right under your "
+            'words ("the Undo below" puts it back).'
         )
         [reply] = await self._talk(text, now, op, brain, action, plain)
         return [Reply(reply.text, undo)]

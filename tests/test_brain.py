@@ -143,6 +143,7 @@ async def test_this_is_not_a_task_takes_the_filing_back(
     item = store.get_item(1)
     assert item is not None and item.status == "dropped"
     assert 'Code just took #1 "Book dentist" off his list' in voice.last.brief
+    assert '"the Undo below" puts it back' in voice.last.brief  # the button is on this reply
     [undo] = taps(reply)
     [back] = await alive.handle_tap(undo)
     assert back.text == "Undone: #1 Book dentist, back to table."
@@ -376,7 +377,8 @@ async def test_the_morning_is_voiced_over_the_plain_list(
     assert "  2. Send the agency proposal · Income engines/agency" in brief
     assert "#5" not in brief.split("Today's plan")[1].split("Done today")[0]
     assert (
-        "Daily habits (buttons under the plan): Workout, Hit protein target, Step count." in brief
+        "Daily habits (buttons under the plan; a tap marks one done): Workout, Hit protein "
+        "target, Step count." in brief
     )
     # The plan is the spine's: the voice only speaks it, and its numbers pick.
     plan = store.plan_for(TODAY)
@@ -426,11 +428,27 @@ async def test_a_morning_the_voice_cannot_speak_is_the_plain_list(
     assert again.text.endswith(PLAIN_BUDGET_NOTE)
 
 
+async def test_a_rest_day_morning_leaves_the_work_queue_out(
+    alive: Dispatcher, store: Store, voice: FakeVoice
+) -> None:
+    seed(store)
+    store.save_rest_days("2026-11", [TODAY], NOW)
+    await say(alive, "what's on my table")
+    morning = voice.last.brief
+    assert voice.last_purpose() == "morning"
+    assert "Today is one of his rest days this month: no work today." in morning
+    assert "Next in line" not in morning and "Overdue" not in morning
+    assert "Open items: 5 (" in morning  # the count stays, the work itself does not
+    await say(alive, "what's my state?")
+    assert "Next in line beyond today's plan:" in voice.last.brief  # asked, he gets the facts
+
+
 async def test_an_empty_list_morning_invites_the_first_tasks(
     alive: Dispatcher, voice: FakeVoice
 ) -> None:
     reply = await say(alive, "what's on my table")
-    assert "Nothing on your list fits today. Send me what's on your mind" in reply.text
+    assert "Your list is empty. Send me what's on your mind, one per line." in reply.text
+    assert "shows everything" not in reply.text
     assert "Open items: none. His list is empty." in voice.last.brief
 
 

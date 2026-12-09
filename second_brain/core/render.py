@@ -297,8 +297,11 @@ def habit_buttons(habits: list[Habit]) -> list[list[Button]]:
     return [buttons[i : i + 2] for i in range(0, len(buttons), 2)]
 
 
-def render_day(plan: DayPlan, now: datetime, today: date) -> NumberedSlice:
-    """The day's plan. Plain and deterministic; numbered items can be picked like a slice."""
+def render_day(plan: DayPlan, now: datetime, today: date, open_n: int) -> NumberedSlice:
+    """The day's plan. Plain and deterministic; numbered items can be picked like a slice.
+
+    `open_n` counts everything open, so an empty list reads as empty, not as "nothing fits".
+    """
     numbered: list[Item] = []
     day = f"{today.strftime('%a')} {today.day} {today.strftime('%b')}"
     label = {"rest": "rest day", "gentle": "slow start", "focus": "focus"}[plan.mode]
@@ -330,15 +333,17 @@ def render_day(plan: DayPlan, now: datetime, today: date) -> NumberedSlice:
         lines += ["", title]
         for p in plan.tasks:
             add(p.item, p.reasons)
+    elif plan.mode != "rest" and open_n == 0:
+        lines += ["", "Your list is empty. Send me what's on your mind, one per line."]
     elif plan.mode == "focus" and plan.lifestyle:
         lines += ["", "No work fits today."]
     elif plan.mode == "focus":
         lines += ["", "Nothing on your list fits today. Send me what's on your mind, one per line."]
     if plan.mode == "focus" and plan.why:
         lines += ["", "Why: " + " ".join(plan.why)]
-    lines.append("")
-    tail = "Reply with a number to start it. " if numbered else ""
-    tail += "Tap a habit when it is done. " if plan.habits else ""
-    tail += '"what\'s on my table" shows everything.'
-    lines.append(tail)
+    hints = ["Reply with a number to start it."] if numbered else []
+    hints += ["Tap a habit when it is done."] if plan.habits else []
+    hints += ['"what\'s on my table" shows everything.'] if open_n else []
+    if hints:
+        lines += ["", " ".join(hints)]
     return NumberedSlice(text="\n".join(lines), numbered=numbered)

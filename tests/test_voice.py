@@ -26,6 +26,21 @@ from tests.conftest import TODAY, make_item
         ("Great work closing the Mercor reply.", "Great work closing the Mercor reply."),
         ("Surely not today.", "Surely not today."),
         ("Sure.", "Sure."),
+        # A note to self about him, ahead of what is said to him, is dropped.
+        (
+            "He's ready to dump tasks, so invite him to go ahead.\nGo ahead, one per line.",
+            "Go ahead, one per line.",
+        ),
+        (
+            "He asked what it means, so explain my last message.\n\nIt means one task per line.",
+            "It means one task per line.",
+        ),
+        # Words about someone else that also speak to him, or a reply of one line, stay.
+        (
+            "He sounds like he has your back.\nCall him today.",
+            "He sounds like he has your back.\nCall him today.",
+        ),
+        ("He's right.", "He's right."),
     ],
 )
 def test_speech_is_cleaned_for_telegram(raw: str, clean: str) -> None:
