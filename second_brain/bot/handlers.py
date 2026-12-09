@@ -1,4 +1,4 @@
-"""python-telegram-bot glue: the single-chat guard, then text, commands and taps."""
+"""python-telegram-bot glue: the single-chat guard, then text, voice notes, commands and taps."""
 
 from __future__ import annotations
 
@@ -6,8 +6,9 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
+from datetime import timedelta
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update, Voice
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -22,6 +23,8 @@ from telegram.ext import (
 )
 
 from second_brain.bot.dispatch import Dispatcher
+from second_brain.bot.transcribe import TranscribeError, Transcriber, VoiceNotSetUp
+from second_brain.config import DEFAULT_VOICE_MAX_SECONDS
 from second_brain.core.render import Reply
 
 log = logging.getLogger(__name__)
@@ -33,6 +36,67 @@ MAX_MESSAGE = 4000
 # Telegram shows "typing..." for about 5 seconds per chat action.
 TYPING_EVERY_S = 4.0
 SORRY_TEXT = "Sorry, something broke on my side. Try that again in a moment."
+VOICE_NOT_SET_UP_TEXT = (
+    "Voice notes aren't set up on my side yet - please type it for now, and I'll read it."
+)
+VOICE_FAILED_TEXT = "I couldn't make out that voice note. Could you try again, or type it?"
+VOICE_EMPTY_TEXT = "I didn't hear any words in that voice note. Could you try again, or type it?"
+VOICE_TOO_LONG_TEXT = (
+    "That voice note is too long for me to transcribe (the limit is {limit}). "
+    "Could you send it in shorter pieces, or type it?"
+)
+
+
+class VoiceProblem(Exception):  # noqa: N818 - carries the friendly reply, not a failure class
+    """A voice note that cannot become text; the message is what to tell the captain."""
+
+
+def _limit_words(seconds: int) -> str:
+    return f"{seconds // 60} min" if seconds >= 120 else f"{seconds} seconds"
+
+
+async def hear(voice: Voice, transcriber: Transcriber | None, max_seconds: int) -> str:
+    """Download a voice note and transcribe it locally; raise VoiceProblem with a friendly
+    reply when it cannot be done. Never returns an empty transcript."""
+    if transcriber is None:
+        raise VoiceProblem(VOICE_NOT_SET_UP_TEXT)
+    duration = voice.duration
+    if (duration.total_seconds() if isinstance(duration, timedelta) else duration) > max_seconds:
+        raise VoiceProblem(VOICE_TOO_LONG_TEXT.format(limit=_limit_words(max_seconds)))
+    try:
+        audio = bytes(await (await voice.get_file()).download_as_bytearray())
+        transcript = (await transcriber.transcribe(audio)).strip()
+    except VoiceNotSetUp as exc:
+        log.warning("voice note received but voice is not set up: %s", exc)
+        raise VoiceProblem(VOICE_NOT_SET_UP_TEXT) from exc
+    except (TranscribeError, TelegramError, OSError) as exc:
+        log.warning("voice note could not be transcribed: %s", exc)
+        raise VoiceProblem(VOICE_FAILED_TEXT) from exc
+    if not transcript:
+        raise VoiceProblem(VOICE_EMPTY_TEXT)
+    return transcript
+
+
+async def voice_note(
+    context: Ctx,
+    message: Message,
+    dispatcher: Dispatcher,
+    transcriber: Transcriber | None,
+    max_seconds: int,
+) -> None:
+    """A voice note becomes text, then takes exactly the path typed text takes. When it cannot
+    become text, the reply is a short friendly line saying why."""
+    assert message.voice is not None
+    async with typing(context, message.chat_id):
+        try:
+            transcript = await hear(message.voice, transcriber, max_seconds)
+        except VoiceProblem as problem:
+            replies = [Reply(str(problem))]
+        else:
+            # Show what was heard (not recorded as a brain message) so a mishearing is visible.
+            await context.bot.send_message(message.chat_id, f"Heard: {transcript}")
+            replies = await dispatcher.handle_text(transcript, message.message_id)
+    await send_replies(context, message.chat_id, replies, dispatcher)
 
 
 def _markup(reply: Reply) -> InlineKeyboardMarkup | None:
@@ -114,7 +178,13 @@ async def send_replies(
             dispatcher.store.record_message("out", part, dispatcher.clock(), sent.message_id)
 
 
-def register(app: Application, dispatcher: Dispatcher, allowed_chat_id: int) -> None:  # type: ignore[type-arg]
+def register(
+    app: Application,  # type: ignore[type-arg]
+    dispatcher: Dispatcher,
+    allowed_chat_id: int,
+    transcriber: Transcriber | None = None,
+    voice_max_seconds: int = DEFAULT_VOICE_MAX_SECONDS,
+) -> None:
     async def guard(update: Update, context: Ctx) -> None:
         """Exactly one chat may talk to the bot. Anything else is dropped with no reply."""
         chat = update.effective_chat
@@ -136,6 +206,11 @@ def register(app: Application, dispatcher: Dispatcher, allowed_chat_id: int) -> 
         async with typing(context, message.chat_id):
             replies = await dispatcher.handle_text(message.text, message.message_id)
         await send(update, context, replies)
+
+    async def on_voice(update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if message is not None and message.voice is not None:
+            await voice_note(context, message, dispatcher, transcriber, voice_max_seconds)
 
     async def on_command(update: Update, context: Ctx) -> None:
         message = update.effective_message
@@ -168,4 +243,5 @@ def register(app: Application, dispatcher: Dispatcher, allowed_chat_id: int) -> 
     app.add_handler(CommandHandler(list(COMMANDS), on_command))
     app.add_handler(CallbackQueryHandler(on_tap))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.VOICE, on_voice))
     app.add_error_handler(on_error)

@@ -15,6 +15,7 @@ from zoneinfo import ZoneInfo
 DEFAULT_MODEL_CHEAP = "claude-haiku-5-5"
 DEFAULT_MODEL_DEEP = "claude-opus-5-5"
 DEFAULT_MONTHLY_BUDGET_USD = 20.0
+DEFAULT_VOICE_MAX_SECONDS = 180
 
 
 class ConfigError(RuntimeError):
@@ -39,6 +40,12 @@ class Config(StoreConfig):
     monthly_budget_usd: float = DEFAULT_MONTHLY_BUDGET_USD
     # What the brain calls him. Empty: his Telegram first name.
     captain_name: str = ""
+    # Voice notes are transcribed locally with whisper.cpp. Empty: voice is not set up and the
+    # bot says so when a voice note arrives. `whisper_bin` is a path or a name found on PATH.
+    whisper_bin: str = ""
+    whisper_model: str = ""
+    # Longest voice note it will transcribe, in seconds.
+    voice_max_seconds: int = DEFAULT_VOICE_MAX_SECONDS
 
 
 def _required(env: Mapping[str, str], name: str) -> str:
@@ -76,6 +83,13 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         raise ConfigError("SB_MONTHLY_BUDGET_USD must be a number of US dollars") from exc
     if budget < 0:
         raise ConfigError("SB_MONTHLY_BUDGET_USD must not be negative")
+    voice_raw = _optional(source, "SB_VOICE_MAX_SECONDS", str(DEFAULT_VOICE_MAX_SECONDS))
+    try:
+        voice_max = int(voice_raw)
+    except ValueError as exc:
+        raise ConfigError("SB_VOICE_MAX_SECONDS must be a whole number of seconds") from exc
+    if voice_max <= 0:
+        raise ConfigError("SB_VOICE_MAX_SECONDS must be positive")
     return Config(
         db_path=store.db_path,
         tz=store.tz,
@@ -86,4 +100,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         model_deep=_optional(source, "SB_MODEL_DEEP", DEFAULT_MODEL_DEEP),
         monthly_budget_usd=budget,
         captain_name=source.get("SB_CAPTAIN_NAME", "").strip(),
+        whisper_bin=source.get("SB_WHISPER_BIN", "").strip(),
+        whisper_model=source.get("SB_WHISPER_MODEL", "").strip(),
+        voice_max_seconds=voice_max,
     )

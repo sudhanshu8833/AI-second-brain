@@ -34,6 +34,7 @@ second_brain/
            Claude calls: ClaudeParser reads, ClaudeVoice speaks; plus the recorded-fixture
            parser), brain.py (context -> voice, with the plain fallbacks), context.py (the
            compact snapshot the voice reads), budget.py (the monthly gate and spend ledger),
+           transcribe.py (voice notes to text, locally: ffmpeg + whisper.cpp),
            handlers.py (python-telegram-bot)
   jobs/    scheduled jobs: the rest-day roll just after midnight
   inbound.py  push a to-do in from another project (see below)
@@ -86,6 +87,7 @@ lines you want into the fixture file.
 2. `git clone` to `/Users/sid/second-brain`, create the venv as above (`pip install -e .`).
 3. `cp .env.example .env && chmod 600 .env`, then fill in the token, chat id and API key.
 4. `mkdir -p data`, then install the launchd job (commands are in the plist header).
+5. Optional, for voice notes: install whisper.cpp and a model (next section).
 
 `.env`, `data/` and `backups/` are gitignored. Logs go to `data/second-brain.log`.
 
@@ -104,6 +106,44 @@ Telegram, API key, `SB_DB_PATH` and `SB_TZ` settings, `.env.example` lists:
   coach. When the deep share of the cap is used up the coach speaks with the cheap model.
 - `SB_CAPTAIN_NAME` (default empty): what the brain calls him. Empty means his Telegram
   first name.
+
+## Voice notes (local transcription)
+
+Send a voice note in the chat and the bot transcribes it on the machine it runs on and
+handles the words exactly as if you had typed them (it replies `Heard: ...` first, so a
+mishearing is visible). Replies stay text. Transcription uses whisper.cpp with ffmpeg
+to decode Telegram's OGG/Opus audio: no cloud service, no API key, no per-minute cost, and
+no Claude tokens (the transcript costs what the same typed message would).
+
+macOS:
+
+```
+brew install whisper-cpp ffmpeg          # provides the whisper-cli binary
+mkdir -p ~/whisper-models
+curl -L -o ~/whisper-models/ggml-base.en.bin \
+  https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.en.bin
+```
+
+Linux or a server: install `ffmpeg` from the package manager, build whisper.cpp
+(`git clone https://github.com/ggml-org/whisper.cpp`, then `cmake -B build && cmake --build
+build -j --config Release`, which produces `build/bin/whisper-cli`), and download the same
+model with `models/download-ggml-model.sh base.en` or the `curl` line above.
+
+Then set, in `.env` (same names on the Mac and the server; only the paths differ):
+
+```
+SB_WHISPER_BIN=whisper-cli                      # a name on PATH, or an absolute path
+SB_WHISPER_MODEL=/Users/sid/whisper-models/ggml-base.en.bin
+```
+
+launchd and systemd start the bot with a minimal `PATH`, so use absolute paths there
+(`which whisper-cli`, and make sure `ffmpeg` is on the service's `PATH`).
+`base.en` (about 150 MB) is fast and good enough for dictated tasks; `small.en` is slower
+and more accurate. Both are English-only models. Voice notes longer than
+`SB_VOICE_MAX_SECONDS` (default 180) are refused with a friendly reply. With the two
+variables empty, or the binary or model missing, a voice note gets a short "voice isn't set
+up yet" reply and everything else keeps working. The bot reads `.env` only at start, so
+restart it after editing `.env`; installing the binary or model needs no restart.
 
 What it costs, measured live: reading a message about $0.0001, a voiced morning or reply
 about $0.0003 to $0.001 on Haiku, a coach turn about $0.012 to $0.022 on Opus. A heavy month
@@ -182,4 +222,4 @@ in), the proactive morning ping (the bot writing first), and longer-term memory 
 
 Later slices: weekly load (Monday prompt, carryover, Sunday report), forgotten nudges in
 messages, tunables from Telegram, search, buckets view, backups, Goals mirroring, the VPS
-move, voice notes.
+move.
