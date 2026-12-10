@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import random
 import sqlite3
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
@@ -27,6 +27,7 @@ from second_brain.core.model import (
 from second_brain.core.push import NudgeKind, NudgeRecord, NudgeResponse, PushKind
 from second_brain.core.restdays import month_key, roll_rest_days
 from second_brain.core.timeutil import from_db, iso_week, local_date, to_db
+from second_brain.store.notes import Notes
 
 # Columns a mutation may change; each is snapshotted into the event payload for undo.
 _MUTABLE = (
@@ -143,6 +144,8 @@ class Store:
     def __init__(self, conn: sqlite3.Connection, tz: ZoneInfo) -> None:
         self.conn = conn
         self.tz = tz
+        # Memory notes and their recall: see second_brain.store.notes.
+        self.notes = Notes(conn, tz)
 
     @contextmanager
     def tx(self) -> Iterator[None]:
@@ -403,6 +406,22 @@ class Store:
             out.append((op, items))
         return out
 
+    def find_items(self, terms: Sequence[str], limit: int = 5) -> list[Item]:
+        """Items (not dropped) whose title has any of `terms`: open ones first, then newest."""
+        if not terms:
+            return []
+        likes = " OR ".join("lower(i.title) LIKE ? ESCAPE '\\'" for _ in terms)
+        args: list[Any] = [
+            "%" + t.lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            for t in terms
+        ]
+        rows = self.conn.execute(
+            _ITEM_SELECT + f" WHERE ({likes}) AND i.status != 'dropped'"
+            " ORDER BY i.status IN ('table', 'doing') DESC, i.id DESC LIMIT ?",
+            [*args, limit],
+        ).fetchall()
+        return [_row_to_item(r) for r in rows]
+
     def item_by_external_key(self, origin: str, external_key: str) -> Item | None:
         row = self.conn.execute(
             _ITEM_SELECT + " WHERE i.origin = ? AND i.external_key = ?", (origin, external_key)
@@ -474,12 +493,9 @@ class Store:
         rows = self.conn.execute("SELECT item_id FROM item_weeks WHERE iso_week = ?", (week,))
         return {int(r[0]) for r in rows}
 
-    def undo(self, now: datetime, op: int, target: int | None = None) -> list[UndoneChange]:
-        """Revert one captain change from the last 10 minutes that is not already undone.
-
-        With no `target`, the newest one; otherwise the change made by message or tap `target`
-        (the Undo button under a filing undoes that filing, whatever came after it).
-        """
+    def undoable_ops(self, now: datetime) -> list[int]:
+        """Messages or taps from the last 10 minutes whose item changes are not undone yet,
+        newest first."""
         since = to_db(now - timedelta(minutes=UNDO_WINDOW_MINUTES))
         undone_ops = {
             int(r[0])
@@ -488,15 +504,23 @@ class Store:
                 " WHERE json_extract(payload, '$.undo_of') IS NOT NULL"
             )
         }
-        candidates = [
-            int(r[0])
-            for r in self.conn.execute(
-                "SELECT json_extract(payload, '$.op') FROM item_events"
-                " WHERE at >= ? AND json_extract(payload, '$.undoable') = 1 ORDER BY id DESC",
-                (since,),
-            )
-            if int(r[0]) not in undone_ops
-        ]
+        ops: list[int] = []
+        for r in self.conn.execute(
+            "SELECT json_extract(payload, '$.op') FROM item_events"
+            " WHERE at >= ? AND json_extract(payload, '$.undoable') = 1 ORDER BY id DESC",
+            (since,),
+        ):
+            if int(r[0]) not in undone_ops and int(r[0]) not in ops:
+                ops.append(int(r[0]))
+        return ops
+
+    def undo(self, now: datetime, op: int, target: int | None = None) -> list[UndoneChange]:
+        """Revert one captain change from the last 10 minutes that is not already undone.
+
+        With no `target`, the newest one; otherwise the change made by message or tap `target`
+        (the Undo button under a filing undoes that filing, whatever came after it).
+        """
+        candidates = self.undoable_ops(now)
         if target is None:
             target = candidates[0] if candidates else None
         elif target not in candidates:

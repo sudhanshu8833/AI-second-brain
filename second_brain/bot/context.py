@@ -2,8 +2,9 @@
 
 Selective on purpose, so every call stays small and cheap: today's plan with its reasons,
 today's and yesterday's progress, the open list as counts plus the few items next in line,
-overdue items, habit streaks, the month's spend, and the last few messages. Never the whole
-history. Every fact in it comes from the store; the voice adds none.
+overdue items, habit streaks, the month's spend, the last few messages, and the handful of his
+notes that match the message being answered. Never the whole history. Every fact in it comes
+from the store; the voice adds none.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ from datetime import datetime, time, timedelta
 from typing import Any
 
 from second_brain.core.model import Item
+from second_brain.core.notes import Note
 from second_brain.core.parse import RecentLine
 from second_brain.core.rank import AskFilter, compose_slice
 from second_brain.core.restdays import month_key
@@ -25,6 +27,8 @@ RECENT_HOURS = 6
 UP_NEXT = 4
 OVERDUE_MAX = 4
 STREAK_DAYS = 60
+# His notes that match the message, at most this many, go into the brief.
+NOTES_IN_BRIEF = 6
 
 
 def recent_lines(
@@ -97,7 +101,10 @@ def build_snapshot(
     cap_usd: float,
     live_ids: Sequence[int] = (),
     before_id: int | None = None,
+    message: str | None = None,
+    notes: Sequence[Note] | None = None,
 ) -> Snapshot:
+    """`notes` are the notes to show the voice; without them, the few that match `message`."""
     tz = store.tz
     local = now.astimezone(tz)
     today = local.date()
@@ -134,6 +141,9 @@ def build_snapshot(
         by_purpose=[(line.purpose, line.calls, line.usd) for line in by_purpose],
     )
 
+    if notes is None:
+        notes = store.notes.recall(message, limit=NOTES_IN_BRIEF) if message else []
+
     return Snapshot(
         now=local,
         mood=store.current_mood(now),
@@ -150,6 +160,7 @@ def build_snapshot(
         spend=spend,
         recent=recent_lines(store, now - timedelta(hours=RECENT_HOURS), RECENT_LIMIT, before_id),
         area_titles=titles,
+        notes=list(notes),
     )
 
 

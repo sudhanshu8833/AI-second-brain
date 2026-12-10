@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from second_brain.core.parse import WireMessage, WireTask
+from second_brain.core.parse import WireMessage, WireNote, WireTask
 
 
 def wire_task(**overrides: Any) -> WireTask:
@@ -24,10 +24,25 @@ def wire_task(**overrides: Any) -> WireTask:
     return WireTask(**fields)
 
 
+def wire_note(**overrides: Any) -> WireNote:
+    fields: dict[str, Any] = {
+        "kind": "fact",
+        "text": "the forex licence costs 15 lakh",
+        "project_slug": "forex-brokerage",
+        "person": "",
+        "place": "",
+        "resurface_on": "",
+    }
+    fields.update(overrides)
+    return WireNote(**fields)
+
+
 def wire(**overrides: Any) -> WireMessage:
     fields: dict[str, Any] = {
         "intent": "dump",
         "tasks": [wire_task()],
+        "notes": [],
+        "query": "",
         "minutes_available": 0,
         "mood_energy": "",
         "project_filter": "",
