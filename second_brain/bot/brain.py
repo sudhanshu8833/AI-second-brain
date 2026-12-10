@@ -18,6 +18,7 @@ from second_brain.bot.budget import BudgetExhaustedError
 from second_brain.bot.claude import VOICE_FAILURES
 from second_brain.bot.context import build_snapshot
 from second_brain.core.coaches import Coach
+from second_brain.core.model import Item
 from second_brain.core.parse import Struggle
 from second_brain.core.voice import (
     Effort,
@@ -27,7 +28,9 @@ from second_brain.core.voice import (
     Voice,
     coach_brief,
     coach_system,
+    evening_brief,
     morning_brief,
+    nudge_brief,
     table_brief,
     talk_brief,
     voice_system,
@@ -45,6 +48,8 @@ SHAPE: dict[Purpose, tuple[int, Effort]] = {
     "talk": (2000, "medium"),
     "morning": (3000, "medium"),
     "coach": (4000, "medium"),
+    "evening": (2000, "medium"),
+    "nudge": (1500, "medium"),
 }
 NAME_CHARS = 40
 _VOWELS = frozenset("aeiouy")
@@ -89,18 +94,36 @@ class Brain:
             self.name = name
 
     def snapshot(self, now: datetime, live_ids: Sequence[int], before_id: int) -> Snapshot:
+        """`before_id` is the message being answered (left out of the recent lines); 0 means
+        there is none: the bot is writing first."""
         return build_snapshot(
-            self.store, now, cap_usd=self.cap_usd, live_ids=live_ids, before_id=before_id
+            self.store, now, cap_usd=self.cap_usd, live_ids=live_ids, before_id=before_id or None
         )
 
     def _system(self) -> str:
         return voice_system(self.name, self.store.projects(active_only=True), self.store.areas())
 
     async def morning(
-        self, now: datetime, op: int, live_ids: Sequence[int], message: str | None
+        self,
+        now: datetime,
+        op: int,
+        live_ids: Sequence[int],
+        message: str | None,
+        *,
+        pushed: bool = False,
     ) -> Said:
-        brief = morning_brief(self.snapshot(now, live_ids, op), message)
+        brief = morning_brief(self.snapshot(now, live_ids, op), message, pushed=pushed)
         return await self._say("morning", "cheap", self._system(), brief)
+
+    async def evening(self, now: datetime, habits_open: Sequence[str]) -> Said:
+        """The evening close, written first."""
+        brief = evening_brief(self.snapshot(now, (), 0), habits_open)
+        return await self._say("evening", "cheap", self._system(), brief)
+
+    async def nudge(self, now: datetime, item: Item, reason: str) -> Said:
+        """One nudge about the one item code picked, written first."""
+        brief = nudge_brief(self.snapshot(now, (), 0), item, reason)
+        return await self._say("nudge", "cheap", self._system(), brief)
 
     async def table(
         self, now: datetime, op: int, live_ids: Sequence[int], message: str, listing: str

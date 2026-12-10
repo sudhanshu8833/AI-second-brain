@@ -109,6 +109,8 @@ VOICED: dict[Purpose, str] = {
     "talk": "Talk reply.",
     "morning": "Morning! Two things today.",
     "coach": "That sounds heavy. How did you sleep?",
+    "evening": "Good day. How was it, in a word?",
+    "nudge": "The RERA check is due tomorrow.",
 }
 
 

@@ -1,26 +1,44 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!--
-  Runs the second-brain bot on the captain's Mac, in long-polling mode.
-  Expects the checkout at /Users/sid/second-brain with a venv in .venv and the secrets in
-  .env (mode 600, never committed). Install:
-    cp launchd/com.sid.second-brain.plist ~/Library/LaunchAgents/
-    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.sid.second-brain.plist
-  Stop:
-    launchctl bootout gui/$(id -u)/com.sid.second-brain
+  Runs the second-brain bot on the captain's Mac, always on: long polling, restarted by launchd
+  if it ever exits, and the Mac kept awake while it runs (caffeinate: no idle sleep, and no
+  system sleep while on mains power), so the morning note goes out at its time.
+
+  A LaunchDaemon, so it keeps running after logout and starts at boot. It still runs as sid
+  (UserName), never as root. Expects the checkout at /Users/sid/second-brain with a venv in
+  .venv and the secrets in .env (mode 600, never committed). Install:
+    sudo cp launchd/com.sid.second-brain.plist /Library/LaunchDaemons/
+    sudo chown root:wheel /Library/LaunchDaemons/com.sid.second-brain.plist
+    sudo launchctl bootstrap system /Library/LaunchDaemons/com.sid.second-brain.plist
+  Check it holds the Mac awake:
+    pmset -g assertions | grep -i caffeinate
+  Stop (and remove):
+    sudo launchctl bootout system/com.sid.second-brain
+  Only one process may poll the bot token: stop any copy run by hand before installing.
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key>
   <string>com.sid.second-brain</string>
+  <key>UserName</key>
+  <string>sid</string>
   <key>ProgramArguments</key>
   <array>
     <string>/bin/zsh</string>
     <string>-c</string>
-    <string>set -a; source ./.env; set +a; exec ./.venv/bin/python -m second_brain</string>
+    <string>set -a; source ./.env; set +a; exec /usr/bin/caffeinate -i -s ./.venv/bin/python -m second_brain</string>
   </array>
   <key>WorkingDirectory</key>
   <string>/Users/sid/second-brain</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>HOME</key>
+    <string>/Users/sid</string>
+    <!-- Homebrew first, so whisper-cli and ffmpeg are found for voice notes. -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

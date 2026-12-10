@@ -1,7 +1,11 @@
 """Scheduled jobs run in-process on python-telegram-bot's JobQueue (APScheduler).
 
 Just after local midnight every day the month's rest days are rolled if the month has none
-yet, so on the 1st the roll covers the whole month. The morning ping arrives in a later phase.
+yet, so on the 1st the roll covers the whole month.
+
+The push engine ticks every minute (and once right after start). Each tick asks the policy
+what may go out now, so a morning missed while the machine slept goes out on the first tick
+after it wakes (until noon), and a restart never sends anything twice.
 """
 
 from __future__ import annotations
@@ -12,11 +16,16 @@ from datetime import datetime, time
 from telegram.ext import Application, ContextTypes
 
 from second_brain.bot.dispatch import Dispatcher
+from second_brain.bot.handlers import send_replies
+from second_brain.bot.push import Pusher
+from second_brain.core.render import Reply
 from second_brain.core.timeutil import local_date
 
 log = logging.getLogger(__name__)
 
 ROLL_AT = time(0, 1)
+PUSH_EVERY_S = 60.0
+PUSH_FIRST_S = 10.0
 
 
 def roll_rest_days(dispatcher: Dispatcher, now: datetime | None = None) -> None:
@@ -26,8 +35,13 @@ def roll_rest_days(dispatcher: Dispatcher, now: datetime | None = None) -> None:
     log.info("rest days for %s: %d set", now.astimezone(store.tz).strftime("%Y-%m"), len(days))
 
 
-def register_jobs(app: Application, dispatcher: Dispatcher) -> None:  # type: ignore[type-arg]
-    """Attach scheduled jobs to the application."""
+def register_jobs(
+    app: Application,  # type: ignore[type-arg]
+    dispatcher: Dispatcher,
+    pusher: Pusher | None = None,
+    chat_id: int | None = None,
+) -> None:
+    """Attach scheduled jobs to the application. With a pusher and its chat, the push tick."""
 
     async def roll(context: ContextTypes.DEFAULT_TYPE) -> None:
         roll_rest_days(dispatcher)
@@ -35,3 +49,28 @@ def register_jobs(app: Application, dispatcher: Dispatcher) -> None:  # type: ig
     assert app.job_queue is not None, "install python-telegram-bot[job-queue]"
     app.job_queue.run_daily(roll, ROLL_AT.replace(tzinfo=dispatcher.store.tz), name="rest-days")
     app.job_queue.run_once(roll, 0, name="rest-days-at-start")
+    if pusher is None or chat_id is None:
+        return
+    if not pusher.enabled:
+        log.info("push engine is off (SB_PUSH_ENABLED): nothing is sent unasked")
+        return
+
+    async def push(context: ContextTypes.DEFAULT_TYPE) -> None:
+        async def send(replies: list[Reply]) -> None:
+            await send_replies(context, chat_id, replies, dispatcher)
+
+        try:
+            await pusher.tick(send)
+        except Exception:
+            log.exception("push tick failed")
+
+    app.job_queue.run_repeating(push, interval=PUSH_EVERY_S, first=PUSH_FIRST_S, name="push")
+    policy = pusher.policy
+    log.info(
+        "push engine on: morning %s, nudge from %s, evening %s, quiet %s, cap %d a day",
+        f"{policy.morning_at:%H:%M}",
+        f"{policy.nudge_at:%H:%M}",
+        f"{policy.evening_at:%H:%M}",
+        policy.quiet,
+        policy.daily_cap,
+    )

@@ -24,7 +24,7 @@ from second_brain.core.model import MOOD_TTL_HOURS, Area, Item, Mood, Project
 from second_brain.core.parse import RecentLine, Struggle, clip, project_lines
 from second_brain.core.timeutil import long_day
 
-Purpose = Literal["talk", "morning", "coach"]
+Purpose = Literal["talk", "morning", "coach", "evening", "nudge"]
 Effort = Literal["low", "medium", "high"]
 
 # Each line of the recent conversation the voice sees is cut to this many characters.
@@ -35,6 +35,8 @@ SPEND_LABELS = {
     "talk": "conversation",
     "morning": "mornings",
     "coach": "coaching",
+    "evening": "evening closes",
+    "nudge": "nudges",
 }
 
 
@@ -370,6 +372,23 @@ Morning (his day's plan):
 - Empty list: a clean slate. Ask what's on his mind, with one concrete example ("renew the
   passport before the 20th"); he can send several at once, one per line.
 - 40 to 90 words, in two or three short paragraphs.
+- When you write first, unasked (the job says so), it is simply his morning note arriving: don't
+  say he asked, don't apologise for writing, and don't ask whether he wants his plan.
+
+Evening close (you write first, unasked, at the end of his day):
+- Close the day warmly from the facts: name one or two things done today. If nothing got done,
+  no guilt; a quiet day is allowed.
+- If daily habits are still open, mention them in a few words: buttons under your note mark them
+  done.
+- End by asking how today was, in a word. Word buttons sit under your note; don't list them.
+- No plan for tomorrow, no new tasks, no list. 25 to 60 words.
+
+Nudge (you write first, unasked, about one item code picked):
+- Only that one item, in plain words, with the reason code gave (due today, due tomorrow,
+  overdue, untouched for weeks). Nothing else: no plan, no other items.
+- Light and optional, never nagging, no guilt. Buttons under your note let him start it, mark it
+  done, snooze it for three days or drop it; don't list them.
+- 15 to 40 words.
 
 Table (he asked to see his table, or part of it):
 - Code chose and numbered the list, and it is shown right under your words, so don't repeat it.
@@ -456,9 +475,14 @@ def _brief(context: str, job: str, message: str | None, action: str | None) -> s
     return "\n".join(parts)
 
 
-def morning_brief(s: Snapshot, message: str | None) -> str:
+def morning_brief(s: Snapshot, message: str | None, *, pushed: bool = False) -> str:
+    asked = (
+        "You are writing first: it is his morning and he has not asked yet."
+        if pushed
+        else "He asked for his day."
+    )
     job = (
-        "He asked for his day. Speak today's plan as your morning note (see Morning). The plan "
+        f"{asked} Speak today's plan as your morning note (see Morning). The plan "
         "is final: code chose it. Use the plan's numbers."
     )
     if s.rest_day:
@@ -466,6 +490,36 @@ def morning_brief(s: Snapshot, message: str | None) -> str:
         # Asked about work later, the talk brief still has it.
         s = replace(s, overdue=[], up_next=[])
     return _brief(render_snapshot(s), job, message, None)
+
+
+def evening_brief(s: Snapshot, habits_open: Sequence[str]) -> str:
+    """The evening close: code chose to send it now; the voice wraps the day."""
+    habits = (
+        f"Daily habits still open today: {', '.join(habits_open)}."
+        if habits_open
+        else "All daily habits are done today."
+    )
+    job = (
+        "You are writing first: it is his evening and he has not written. Send the evening "
+        "close (see Evening close)."
+    )
+    s = replace(s, up_next=[], overdue=[])
+    return _brief(render_snapshot(s), job, None, habits)
+
+
+def nudge_brief(s: Snapshot, item: Item, reason: str) -> str:
+    """One nudge about one item: code picked the item and the reason; the voice says it."""
+    today = s.now.date()
+    action = (
+        f"Code picked one item worth a nudge now: {item_brief(item, s.area_titles, today)}. "
+        f"Why now: {reason}."
+    )
+    job = (
+        "You are writing first, unasked, about that one item (see Nudge). Name it by its words, "
+        "never by a number."
+    )
+    s = replace(s, up_next=[], overdue=[])
+    return _brief(render_snapshot(s), job, None, action)
 
 
 def talk_brief(s: Snapshot, message: str, action: str | None = None) -> str:

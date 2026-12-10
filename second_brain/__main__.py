@@ -16,6 +16,7 @@ from second_brain.bot.budget import Budget
 from second_brain.bot.claude import ClaudeParser, ClaudeVoice
 from second_brain.bot.dispatch import Dispatcher
 from second_brain.bot.handlers import register
+from second_brain.bot.push import Pusher
 from second_brain.bot.transcribe import WhisperCpp
 from second_brain.config import Config, ConfigError, load_config
 from second_brain.jobs import register_jobs
@@ -52,7 +53,8 @@ def build_app(config: Config) -> Application:  # type: ignore[type-arg]
         transcriber=transcriber,
         voice_max_seconds=config.voice_max_seconds,
     )
-    register_jobs(app, dispatcher)
+    pusher = Pusher(dispatcher, config.push, enabled=config.push_enabled)
+    register_jobs(app, dispatcher, pusher, config.allowed_chat_id)
     return app
 
 
