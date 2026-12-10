@@ -14,6 +14,8 @@ and phase 2, the brain: it tells a task from talk before filing anything, answer
 from a compact context, voices the morning, and eases him in on a low day with a coach.
 The push engine makes it write first: a morning note, an evening close and at most one nudge
 a day, decided by code under a hard daily cap and quiet hours.
+It also remembers: "remember that ..." keeps a typed note (person, place, idea, fact,
+decision, feeling), and "what do I know about Raj?" finds it again (see Memory notes).
 
 The brain is split in two. The deterministic spine (code) owns what exists, the load and
 selection, ranking, the rest-day calendar and money. Claude owns understanding, voice, mood
@@ -29,10 +31,12 @@ second_brain/
            the flat WireMessage sent to Claude, and the prompt), render.py (reply text and
            buttons), morning.py (the day's plan), restdays.py (the monthly roll),
            budget.py (prices and the budget rule), fallback.py (reading without Claude),
+           notes.py (memory notes: kinds, search terms, how a note reads),
            voice.py (the brain's persona, ground rules and briefs, and the context block it
            reads), coaches.py (the easing coach; area coaches plug in here), push.py (the
            push policy: daily cap, quiet hours, catch-up; and the nudge planner)
-  store/   SQLite (WAL, UTC text times): db.py (connect, migrations), repo.py (queries)
+  store/   SQLite (WAL, UTC text times): db.py (connect, migrations), repo.py (queries),
+           notes.py (memory notes: add_note, recall over FTS5, Undo)
   bot/     dispatch.py (ParsedMessage -> change -> reply, no Telegram), claude.py (the only
            Claude calls: ClaudeParser reads, ClaudeVoice speaks; plus the recorded-fixture
            parser), brain.py (context -> voice, with the plain fallbacks), context.py (the
@@ -43,7 +47,9 @@ second_brain/
   jobs/    scheduled jobs: the rest-day roll just after midnight, the push tick every minute
   inbound.py  push a to-do in from another project (see below)
 migrations/  numbered SQL; 001 creates the MVP tables, 002 the alive-engine spine, 003 the
-             push engine (push_log, nudge_log, evening_words)
+             push engine (push_log, nudge_log, evening_words), 004 the memory notes and their
+             FTS5 index. Applied versions are kept in schema_migrations, so a lower number
+             merged later still runs.
 launchd/     com.sid.second-brain.plist for the Mac
 tests/       pytest, with recorded Claude fixtures in tests/fixtures/
 ```
@@ -293,12 +299,32 @@ Rest days: 3 random days a month (any weekday), rolled just after midnight on th
 on first use, among the days left, if the bot was down) and stored in `rest_days`. Nothing
 shows them ahead of time; the plan reveals one that morning.
 
+## Memory notes
+
+A message he asks it to keep ("remember that the forex licence costs 15 lakh", "note: Raj is
+the broker for the Bhopal plot") is read as `note`: the same single parse call writes one
+atomic, typed note per thing (person, place, idea, fact, decision or feeling), tied to a
+project and, by name, to a person or place, with an optional date to see it again. Code stores
+it in `memory_notes`; the receipt carries an Undo, and "undo" within 10 minutes forgets it.
+A thing to do ("remember to call mom") is still a task.
+
+Asking ("what do I know about Raj?", "where was that plot?") is read as `recall`. Code searches
+the notes with SQLite FTS5 (porter stemming, BM25, the person, place and project weighing more
+than the text) and his item titles, with no model call; the voice answers from the hits, which
+are folded under the reply. Past the budget it still works, as a plain list. Every other reply
+also sees the handful of notes that match his message, in a small block of its context.
+
+Other code adds notes through `store.notes.add_note(kind, text, now=..., project_slug=...,
+person=..., place=..., resurface_on=..., source=..., facts=...)` and finds them with
+`store.notes.recall(query, kinds=..., project_slug=..., limit=...)`; see
+`second_brain/store/notes.py`.
+
 ## Not built yet
 
 Next for the brain: specialist and area coaches beside the easing one (a physique coach for
 Self & lifestyle, a career coach for Income engines; `core/coaches.py` is where they plug
-in), and longer-term memory notes.
+in), notes from contacts, pins, photos and forwards, ideas that resurface on their date, and a
+weekly profile written from the notes.
 
 Later slices: weekly load (Monday prompt, carryover, Sunday report and review), tunables from
-Telegram (push times, quiet hours, fewer nudges), search, buckets view, backups, Goals
-mirroring.
+Telegram (push times, quiet hours, fewer nudges), buckets view, backups, Goals mirroring.

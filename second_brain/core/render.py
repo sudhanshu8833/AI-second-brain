@@ -8,6 +8,7 @@ from datetime import date, datetime
 
 from second_brain.core.model import MOOD_ALLOWS, Energy, Habit, Item, Mood
 from second_brain.core.morning import DayPlan
+from second_brain.core.notes import Note, note_tags
 from second_brain.core.rank import AskFilter, Scored, Slice, explain
 from second_brain.core.timeutil import long_day
 
@@ -47,6 +48,8 @@ Pick: reply with a number from a list; "more" shows the next 5. Or ask: "30 min,
 Finish: "done 41", "done the dentist thing", or just "done".
   Also "park 38", "drop 22", "defer 17 to next week", "41 is deep, P1",
   and "undo" (your last change, within 10 minutes).
+Remember: "remember that the forex licence costs 15 lakh", "note: Raj is the Bhopal broker".
+  Each note gets an Undo. Ask later: "what do I know about Raj?", "where was that plot?".
 Talk to me: "why these?", "how am I doing today?", "what have I spent this month?",
   or just tell me how you're feeling. Low day? Say so, and we'll start slow.
 Mood: "I'm fried", "feeling sharp", or /mood. It lasts 3 hours and shapes what I show you.
@@ -59,7 +62,6 @@ NOT_YET_TEXT = {
     "weekly": "The weekly review isn't built yet. For now, \"what's on my table\" shows where "
     "things stand.",
     "assign": "Planning the week isn't built yet, so everything stays on the table for now.",
-    "search": "Search isn't built yet. \"what's on my table\" shows everything that is open.",
 }
 
 # What talk gets when the bot runs without the brain (no voice configured).
@@ -106,6 +108,38 @@ def filed_text(item: Item, low_confidence: bool, note: str | None = None) -> str
         else f"Filed #{item.id} in {item.project_slug} · {tags}"
     )
     return f"{text}\n{note}" if note else text
+
+
+def noted_text(notes: list[Note]) -> str:
+    """The receipt for notes kept: 'Noted: the forex licence costs 15 lakh (fact · forex)'."""
+    if len(notes) == 1:
+        return f"Noted: {notes[0].text} ({note_tags(notes[0])})"
+    lines = [f"Noted {len(notes)} things:"]
+    lines.extend(f"- {n.text} ({note_tags(n)})" for n in notes)
+    return "\n".join(lines)
+
+
+def recall_text(query: str, notes: list[str], items: list[str]) -> str:
+    """What code found for a recall question: note lines, then matching items, or a clear miss.
+
+    `notes` and `items` are already rendered lines.
+    """
+    if not notes and not items:
+        return (
+            f'I have nothing on "{query}" yet. Tell me "remember that ..." and I\'ll keep it.'
+            if query
+            else 'What should I look for? Ask like "what do I know about Raj?".'
+        )
+    out: list[str] = []
+    if notes:
+        out.append(f'Your notes on "{query}", best match first:' if query else "Your notes:")
+        out.extend(f"- {line}" for line in notes)
+    if items:
+        if out:
+            out.append("")
+        out.append("On your list:")
+        out.extend(f"- {line}" for line in items)
+    return "\n".join(out)
 
 
 def filed_buttons(

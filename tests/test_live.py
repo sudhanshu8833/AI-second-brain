@@ -89,3 +89,18 @@ async def test_live_morning_is_voiced_and_a_low_day_is_coached(
     purposes = {r[0] for r in store.conn.execute("SELECT purpose FROM spend_ledger")}
     assert {"parse", "morning", "coach"} <= purposes
     assert budget.spent() < 0.2
+
+
+async def test_live_a_note_is_kept_and_recalled(store: Store, client: AsyncAnthropic) -> None:
+    """A thing to know is a note, a thing to do stays a task, and recall answers from notes."""
+    bot, budget = _live_bot(store, client)
+    [kept] = await bot.handle_text("remember that Raj is the broker for the Bhopal plot")
+    assert kept.text.startswith("Noted"), kept.text
+    [filed] = await bot.handle_text("remember to call mom tonight")
+    assert filed.text.startswith("Filed"), filed.text
+    assert [n.person or n.text for n in store.notes.recall("raj")]
+    [answer] = await bot.handle_text("what do I know about Raj?")
+    assert answer.html is not None and "Bhopal" in answer.html
+    purposes = {r[0] for r in store.conn.execute("SELECT purpose FROM spend_ledger")}
+    assert purposes == {"parse", "talk"}
+    assert budget.spent() < 0.05

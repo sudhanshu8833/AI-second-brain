@@ -1,6 +1,7 @@
 """The parse contract: one inbound message in, one ParsedMessage out.
 
-Every message is classified before anything is filed: one or more tasks to file (`dump`), a
+Every message is classified before anything is filed: one or more tasks to file (`dump`), one
+or more things to remember (`note`), a question about what he told it before (`recall`), a
 question or command about the table (`ask`, `start`, `undo`, `retract`, ...), or the captain
 simply talking (`talk`). Talk is answered, never filed.
 
@@ -28,6 +29,7 @@ from second_brain.core.model import (
     Project,
     round_estimate,
 )
+from second_brain.core.notes import NOTE_CHARS, NoteKind
 
 Intent = Literal[
     "dump",
@@ -41,7 +43,8 @@ Intent = Literal[
     "weekly",
     "assign",
     "edit",
-    "search",
+    "note",
+    "recall",
     "undo",
     "retract",
     "help",
@@ -51,6 +54,8 @@ EnergyTag = Literal["deep", "light", "admin", "social"]
 # How the captain is struggling, when he says so: it picks the coach's opening.
 Struggle = Literal["low", "stuck", "overwhelmed"]
 
+# One message keeps at most this many notes.
+MAX_NOTES = 10
 # One message files at most this many tasks (the receipt says so when it hits the cap); past
 # it, a message is more likely a paste than a dump.
 MAX_TASKS = 20
@@ -88,10 +93,25 @@ class TaskSpec(BaseModel):
     confidence: float = 1.0
 
 
+class NoteSpec(BaseModel):
+    """One thing to remember from a note message: atomic, typed, in his words."""
+
+    kind: NoteKind
+    text: str
+    project_slug: str | None = None
+    person: str | None = None
+    place: str | None = None
+    resurface_on: date | None = None
+
+
 class ParsedMessage(BaseModel):
     intent: Intent
     # dump: one entry per thing to file, in the captain's order
     tasks: list[TaskSpec] = Field(default_factory=list)
+    # note: one entry per thing to remember, in his order
+    notes: list[NoteSpec] = Field(default_factory=list)
+    # recall: the words to search his notes for ("raj", "bhopal plot")
+    query: str | None = None
     # ask / mood
     minutes_available: int | None = None
     mood_energy: EnergyTag | None = None
@@ -163,11 +183,37 @@ class WireTask(BaseModel):
         )
 
 
+class WireNote(BaseModel):
+    """NoteSpec as Claude writes it. Unused fields are ""."""
+
+    kind: NoteKind
+    text: str
+    project_slug: str
+    person: str
+    place: str
+    resurface_on: str
+
+    def to_spec(self) -> NoteSpec | None:
+        text = " ".join(self.text.split())
+        if not text:
+            return None
+        return NoteSpec(
+            kind=self.kind,
+            text=text[:NOTE_CHARS],
+            project_slug=_slug(self.project_slug),
+            person=_text(self.person),
+            place=_text(self.place),
+            resurface_on=_date(self.resurface_on),
+        )
+
+
 class WireMessage(BaseModel):
     """ParsedMessage as Claude writes it. Unused fields are "", 0 or []."""
 
     intent: Intent
     tasks: list[WireTask]
+    notes: list[WireNote]
+    query: str
     minutes_available: int
     mood_energy: WireEnergy
     project_filter: str
@@ -181,15 +227,19 @@ class WireMessage(BaseModel):
     def to_parsed(self) -> ParsedMessage:
         """Map the sentinels to None and drop values the schema could not constrain.
 
-        A dump with nothing nameable in it is talk: there is nothing to file.
+        A dump with nothing nameable in it is talk: there is nothing to file. So is a note with
+        nothing to keep.
         """
         tasks = [t for t in (w.to_spec() for w in self.tasks[:MAX_TASKS]) if t is not None]
+        notes = [n for n in (w.to_spec() for w in self.notes[:MAX_NOTES]) if n is not None]
         intent: Intent = self.intent
-        if intent == "dump" and not tasks:
+        if (intent == "dump" and not tasks) or (intent == "note" and not notes):
             intent = "talk"
         return ParsedMessage(
             intent=intent,
             tasks=tasks if intent == "dump" else [],
+            notes=notes if intent == "note" else [],
+            query=_text(self.query) if intent == "recall" else None,
             minutes_available=self.minutes_available if self.minutes_available > 0 else None,
             mood_energy=self.mood_energy or None,
             project_filter=_slug(self.project_filter),
@@ -295,8 +345,18 @@ _INTENTS = """\
 - talk: him talking to you rather than filing or commanding: greetings, thanks, reactions,
   questions ("what does it mean?", "why these?", "what's my state?", "what have I spent this
   month?", "2+2?"), feelings and venting, and talk about adding tasks.
-- weekly, assign, edit, search: weekly report; naming this week's items; changing an item's
-  fields by text ("41 is deep not admin"); finding items ("what did I say about the dentist").
+- note: something to know, not to do, that he wants kept: a fact, a person, a place, an idea,
+  a decision or a feeling. "remember that the forex licence costs 15 lakh", "note: Raj is the
+  broker for the Bhopal plot, sharp but slow to reply", "idea: a reel on lock-free queues",
+  "decided to park the bar until March", "the plot is on Kolar road, near the petrol pump",
+  "I'm dreading the Mercor interview, remember that". Put each thing in `notes`.
+- recall: he asks what he told you before, or to find something: "what do I know about Raj?",
+  "where was that plot?", "what did I decide about the bar?", "what did I say about the
+  dentist?", "any ideas for content?". Set `query` to the few words to search for, his names
+  and nouns ("raj", "plot", "bar decide", "dentist", "content ideas"), and project_filter when
+  he names a project.
+- weekly, assign, edit: weekly report; naming this week's items; changing an item's fields by
+  text ("41 is deep not admin").
 
 Task or talk: a concrete thing he could do or must remember is a dump; talk about the
 conversation, about you, or about himself is talk. Use the recent conversation to tell: a reply
@@ -304,6 +364,11 @@ to your question or a reaction to your last message is talk, not a new task. Tha
 answer names something on his plate: asked what is weighing on him, "the proposal mostly, it's
 due friday and I haven't started" is talk. When you invited him to send tasks, what he sends is a
 dump, and a new thing he asks you to note ("oh and remind me to call mom") is a dump anywhere.
+
+Task or note: something to do ("remember to call mom", "remind me to renew the passport") is a
+dump; something to know ("remember that mom's flight lands at 6", "Raj's number is with
+Priya") is a note. A message he tells you to keep is a note even when it sounds like talk.
+Him just telling you how he feels, with no ask to keep it, is talk or mood, not a note.
 """
 
 _RULES = """\
@@ -324,6 +389,18 @@ Filing rules for each task in a dump:
    ("(forex)", "the agency proposal") is sure, 1, however short the title and whatever other
    project's keyword appears.
 
+Writing each note in a note message:
+1. One thing per note. Several facts in one message are several notes, in his order.
+2. text: the thing itself in his words, short and complete enough to make sense alone months
+   later ("Raj is the broker for the Bhopal plot; sharp but slow to reply"). Never "he said".
+3. kind: person (who someone is to him), place (where something is), idea (something he might
+   do or make), fact (a number, a detail, a rule), decision (what he settled on), feeling (how
+   something sits with him).
+4. project_slug when it is clearly about one of the active projects, else "". person: the
+   person it is about, as he names them, else "". place: the place it is about, else "".
+5. resurface_on: an ISO date when he says when to see it again ("next week" = that Monday),
+   else "".
+
 Mood, in any intent: set mood_energy when he states his energy or clearly implies it ("slept 4
 hours" or "ugh, wrecked" is light; "feeling sharp" or "fresh today" is deep).
 
@@ -333,7 +410,8 @@ he is anxious about it. Tiredness or a bad night alone ("slept 4 hours, what's o
 energy") is a light mood_energy, not a struggle. Otherwise "".
 
 Output: fill every field. A field that does not apply is "" (text), 0 (numbers) or [] (lists);
-tasks is [] unless the intent is dump; confidence is 1 when it does not apply.
+tasks is [] unless the intent is dump; notes is [] unless the intent is note; query is ""
+unless the intent is recall; confidence is 1 when it does not apply.
 
 Item references: "#41" or a bare number larger than the last list is an id; a number that
 matches the last list shown is a list_number; words are a title; "that"/"it" is that.
@@ -356,8 +434,9 @@ def build_system_prompt(
         "You read each message the captain sends to his second brain over Telegram and classify "
         "it into the output schema. You never reply to him and never decide anything for him: "
         "code acts on your reading, and another voice writes the replies. First decide what "
-        "kind of message it is: one or more tasks to file, a question or command, or him "
-        "talking to you. Never file talk as a task.\n\n"
+        "kind of message it is: one or more tasks to file, things to remember, a question "
+        "about what he told you before, a question or command, or him talking to you. Never "
+        "file talk as a task.\n\n"
         f"Intents:\n{_INTENTS}\n"
         f"Energy tags and what the captain says for each:\n{energy_lines}\n\n"
         f"Active projects by focus area (slug: title):\n{project_lines(projects, areas)}\n\n"

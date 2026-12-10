@@ -18,6 +18,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from second_brain.bot.brain import Brain
 from second_brain.bot.budget import BudgetExhaustedError
@@ -43,10 +44,12 @@ from second_brain.core.model import (
     round_estimate,
 )
 from second_brain.core.morning import DayPlan, plan_day
+from second_brain.core.notes import note_line, search_terms
 from second_brain.core.parse import (
     MAX_TASKS,
     EditPair,
     ItemRef,
+    NoteSpec,
     ParseContext,
     ParsedMessage,
     Parser,
@@ -75,6 +78,8 @@ from second_brain.core.render import (
     fmt_minutes,
     habit_buttons,
     mood_buttons,
+    noted_text,
+    recall_text,
     render_day,
     render_slice,
     surfaced_ids,
@@ -104,6 +109,8 @@ PARSE_RECENT_LIMIT = 4
 # only when it is this recent; an older one goes back by name.
 RETRACT_HOURS = 24
 RETRACT_MINUTES = 30
+# A recall answer lists at most this many of his items whose titles match.
+RECALL_ITEMS = 5
 # Statuses an item is still on his list in.
 OPEN = ("table", "doing")
 # Words he points with that are not part of an item's title: "the dentist one", "that thing".
@@ -184,6 +191,15 @@ class Placement:
     priority: int
     deadline: date | None
     confidence: float
+
+
+def _item_found(item: Item, tz: ZoneInfo) -> str:
+    """'#12 Book dentist · life-admin · open' for a recall answer."""
+    if item.status == "done" and item.done_at is not None:
+        state = f"done {long_day(item.done_at.astimezone(tz).date())}"
+    else:
+        state = {"table": "open", "doing": "in progress"}.get(item.status, item.status)
+    return f"#{item.id} {item.title} · {item.project_slug} · {state}"
 
 
 def priority_from_deadline(deadline: date | None, today: date) -> int:
@@ -425,6 +441,14 @@ class Dispatcher:
                 filed = "Code just filed what he sent; the receipt is above your reply."
                 replies += await self._ease(parsed, text, now, op, brain, action=filed)
             return replies
+        if intent == "note":
+            replies = self._note(parsed, text, now, op)
+            if brain is not None and parsed.struggle is not None:
+                kept = "Code just kept what he said as a note; the receipt is above your reply."
+                replies += await self._ease(parsed, text, now, op, brain, action=kept)
+            return replies
+        if intent == "recall":
+            return await self._recall(parsed, text, now, op, brain)
         if intent == "ask":
             return await self._ask(parsed, text, now, op, brain)
         if intent == "start":
@@ -488,6 +512,51 @@ class Dispatcher:
                 self.store, now - timedelta(minutes=PARSE_RECENT_MINUTES), PARSE_RECENT_LIMIT
             ),
         )
+
+    # -- notes and recall ---------------------------------------------------------------
+
+    def _note(self, parsed: ParsedMessage, text: str, now: datetime, op: int) -> list[Reply]:
+        """Keep each thing he asked to remember as its own note, all under one Undo."""
+        specs = parsed.notes or [NoteSpec(kind="fact", text=text)]
+        with self.store.tx():
+            notes = [
+                self.store.notes.add_note(
+                    spec.kind,
+                    spec.text,
+                    now=now,
+                    project_slug=spec.project_slug,
+                    person=spec.person,
+                    place=spec.place,
+                    resurface_on=spec.resurface_on,
+                    source_message_id=op,
+                )
+                for spec in specs
+            ]
+        return [Reply(noted_text(notes), [[Button("Undo", f"undo:{op}")]])]
+
+    async def _recall(
+        self, parsed: ParsedMessage, text: str, now: datetime, op: int, brain: Brain | None
+    ) -> list[Reply]:
+        """Search his notes (and his items' titles) in code; the voice answers from the hits."""
+        query = parsed.query or text
+        terms = search_terms(query)
+        notes = self.store.notes.recall(query, project_slug=parsed.project_filter)
+        items = self.store.find_items(terms, RECALL_ITEMS)
+        tz = self.store.tz
+        today = local_date(now, tz)
+        label = " ".join(terms)
+        plain = recall_text(
+            label,
+            [note_line(n, today, tz) for n in notes],
+            [_item_found(i, tz) for i in items],
+        )
+        if brain is None:
+            return [Reply(plain)]
+        said = await brain.recall(now, op, self.state.live_slice(now), text, label, notes, items)
+        if said.text is None:
+            note = f"\n{PLAIN_BUDGET_NOTE}" if said.budget else ""
+            return [Reply(plain + note)]
+        return [voiced_reply(said.text, plain if notes or items else None)]
 
     # -- dump ---------------------------------------------------------------------------
 
@@ -1257,10 +1326,18 @@ class Dispatcher:
         return filed if filed.created_at > started else current
 
     def _undo(self, now: datetime, op: int, target: int | None = None) -> list[Reply]:
-        changes = self.store.undo(now, op, target)
-        if not changes and target is not None:
+        """Undo one change from the last 10 minutes: items refiled or reverted, notes forgotten.
+
+        With no `target`, the newest change, whether it filed or changed items or kept notes.
+        """
+        if target is None:
+            newest = [*self.store.undoable_ops(now)[:1], *self.store.notes.undoable_ops(now)[:1]]
+            target = max(newest, default=None)
+        forgotten = self.store.notes.undo(target, now) if target is not None else []
+        changes = self.store.undo(now, op, target) if target is not None else []
+        if not changes and not forgotten and target is not None:
             return [Reply("Too late to undo that one (10 minutes), or it is undone already.")]
-        if not changes:
+        if not changes and not forgotten:
             return [Reply("Nothing to undo from the last 10 minutes.")]
         lines = []
         for ch in changes:
@@ -1270,6 +1347,7 @@ class Dispatcher:
             lines.append(f"Undone: #{ch.item_id} {ch.title}, {what}.")
             if self.state.current_item_id == ch.item_id and status != "doing":
                 self.state.current_item_id = None
+        lines.extend(f"Forgotten: {n.text}" for n in forgotten)
         return [Reply("\n".join(lines))]
 
     # -- taps ---------------------------------------------------------------------------

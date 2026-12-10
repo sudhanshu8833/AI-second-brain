@@ -19,6 +19,7 @@ from second_brain.bot.claude import VOICE_FAILURES
 from second_brain.bot.context import build_snapshot
 from second_brain.core.coaches import Coach
 from second_brain.core.model import Item
+from second_brain.core.notes import Note
 from second_brain.core.parse import Struggle
 from second_brain.core.voice import (
     Effort,
@@ -31,6 +32,7 @@ from second_brain.core.voice import (
     evening_brief,
     morning_brief,
     nudge_brief,
+    recall_brief,
     table_brief,
     talk_brief,
     voice_system,
@@ -93,11 +95,24 @@ class Brain:
         if not self._name_is_set and looks_like_a_name(name):
             self.name = name
 
-    def snapshot(self, now: datetime, live_ids: Sequence[int], before_id: int) -> Snapshot:
+    def snapshot(
+        self,
+        now: datetime,
+        live_ids: Sequence[int],
+        before_id: int,
+        message: str | None = None,
+        notes: Sequence[Note] | None = None,
+    ) -> Snapshot:
         """`before_id` is the message being answered (left out of the recent lines); 0 means
-        there is none: the bot is writing first."""
+        there is none: the bot is writing first. `message` picks the notes the voice sees."""
         return build_snapshot(
-            self.store, now, cap_usd=self.cap_usd, live_ids=live_ids, before_id=before_id or None
+            self.store,
+            now,
+            cap_usd=self.cap_usd,
+            live_ids=live_ids,
+            before_id=before_id or None,
+            message=message,
+            notes=notes,
         )
 
     def _system(self) -> str:
@@ -112,7 +127,8 @@ class Brain:
         *,
         pushed: bool = False,
     ) -> Said:
-        brief = morning_brief(self.snapshot(now, live_ids, op), message, pushed=pushed)
+        snapshot = self.snapshot(now, live_ids, op, message)
+        brief = morning_brief(snapshot, message, pushed=pushed)
         return await self._say("morning", "cheap", self._system(), brief)
 
     async def evening(self, now: datetime, habits_open: Sequence[str]) -> Said:
@@ -129,7 +145,7 @@ class Brain:
         self, now: datetime, op: int, live_ids: Sequence[int], message: str, listing: str
     ) -> Said:
         """A line or two leading into the list he asked for."""
-        brief = table_brief(self.snapshot(now, live_ids, op), message, listing)
+        brief = table_brief(self.snapshot(now, live_ids, op, message), message, listing)
         return await self._say("talk", "cheap", self._system(), brief)
 
     async def talk(
@@ -140,7 +156,22 @@ class Brain:
         message: str,
         action: str | None = None,
     ) -> Said:
-        brief = talk_brief(self.snapshot(now, live_ids, op), message, action)
+        brief = talk_brief(self.snapshot(now, live_ids, op, message), message, action)
+        return await self._say("talk", "cheap", self._system(), brief)
+
+    async def recall(
+        self,
+        now: datetime,
+        op: int,
+        live_ids: Sequence[int],
+        message: str,
+        query: str,
+        notes: Sequence[Note],
+        items: Sequence[Item],
+    ) -> Said:
+        """Answer a recall question from what code found: `notes` and `items`, nothing else."""
+        snapshot = self.snapshot(now, live_ids, op, message, notes)
+        brief = recall_brief(snapshot, message, query, items)
         return await self._say("talk", "cheap", self._system(), brief)
 
     async def coach(
@@ -155,7 +186,8 @@ class Brain:
         first_turn: bool,
         action: str | None = None,
     ) -> Said:
-        brief = coach_brief(self.snapshot(now, live_ids, op), message, struggle, first_turn, action)
+        snapshot = self.snapshot(now, live_ids, op, message)
+        brief = coach_brief(snapshot, message, struggle, first_turn, action)
         system = coach_system(
             coach, self.name, self.store.projects(active_only=True), self.store.areas()
         )
