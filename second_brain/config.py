@@ -19,6 +19,10 @@ DEFAULT_MODEL_CHEAP = "claude-haiku-5-5"
 DEFAULT_MODEL_DEEP = "claude-opus-5-5"
 DEFAULT_MONTHLY_BUDGET_USD = 20.0
 DEFAULT_VOICE_MAX_SECONDS = 180
+# Largest photo it reads, in megabytes. The API takes images up to 5 MB; Telegram lets a bot
+# download files up to 20 MB.
+DEFAULT_PHOTO_MAX_MB = 5.0
+PHOTO_MAX_MB_LIMIT = 5.0
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
 
@@ -55,6 +59,11 @@ class Config(StoreConfig):
     # Off: nothing is ever sent unasked.
     push_enabled: bool = True
     push: PushPolicy = field(default_factory=PushPolicy)
+    # Photos: the model that reads them (empty: the cheap one), where the downloaded images are
+    # kept (empty: a photos folder beside the database), and the largest one it takes.
+    model_vision: str = DEFAULT_MODEL_CHEAP
+    photo_dir: Path = Path("data/photos")
+    photo_max_mb: float = DEFAULT_PHOTO_MAX_MB
 
 
 def _required(env: Mapping[str, str], name: str) -> str:
@@ -156,13 +165,22 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         raise ConfigError("SB_VOICE_MAX_SECONDS must be a whole number of seconds") from exc
     if voice_max <= 0:
         raise ConfigError("SB_VOICE_MAX_SECONDS must be positive")
+    photo_raw = _optional(source, "SB_PHOTO_MAX_MB", str(DEFAULT_PHOTO_MAX_MB))
+    try:
+        photo_max = float(photo_raw)
+    except ValueError as exc:
+        raise ConfigError("SB_PHOTO_MAX_MB must be a number of megabytes") from exc
+    if not 0 < photo_max <= PHOTO_MAX_MB_LIMIT:
+        raise ConfigError(f"SB_PHOTO_MAX_MB must be above 0 and at most {PHOTO_MAX_MB_LIMIT:g}")
+    model_cheap = _optional(source, "SB_MODEL_CHEAP", DEFAULT_MODEL_CHEAP)
+    photo_dir = source.get("SB_PHOTO_DIR", "").strip()
     return Config(
         db_path=store.db_path,
         tz=store.tz,
         telegram_bot_token=_required(source, "TELEGRAM_BOT_TOKEN"),
         allowed_chat_id=chat_id,
         anthropic_api_key=_required(source, "ANTHROPIC_API_KEY"),
-        model_cheap=_optional(source, "SB_MODEL_CHEAP", DEFAULT_MODEL_CHEAP),
+        model_cheap=model_cheap,
         model_deep=_optional(source, "SB_MODEL_DEEP", DEFAULT_MODEL_DEEP),
         monthly_budget_usd=budget,
         captain_name=source.get("SB_CAPTAIN_NAME", "").strip(),
@@ -171,4 +189,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         voice_max_seconds=voice_max,
         push_enabled=_flag(source, "SB_PUSH_ENABLED", True),
         push=load_push_policy(source),
+        model_vision=_optional(source, "SB_MODEL_VISION", model_cheap),
+        photo_dir=Path(photo_dir).expanduser() if photo_dir else store.db_path.parent / "photos",
+        photo_max_mb=photo_max,
     )

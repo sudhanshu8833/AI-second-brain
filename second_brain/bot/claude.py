@@ -9,18 +9,30 @@ spend ledger.
 
 from __future__ import annotations
 
+import base64
 import json
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 import anthropic
 from anthropic import AsyncAnthropic
 from pydantic import ValidationError
 
 from second_brain.bot.budget import Budget, BudgetExhaustedError
-from second_brain.core.budget import Tier, estimate_cost
-from second_brain.core.parse import ParsedMessage, ParseResult, WireMessage
+from second_brain.core.budget import CHARS_PER_TOKEN, Tier, estimate_cost
+from second_brain.core.intake import (
+    FORWARD_READ_CHARS,
+    FORWARD_SYSTEM,
+    PHOTO_SYSTEM,
+    ForwardIn,
+    ForwardRead,
+    PhotoIn,
+    PhotoRead,
+    WireForwardRead,
+    WirePhotoRead,
+)
+from second_brain.core.parse import ParsedMessage, ParseResult, WireMessage, clip
 from second_brain.core.voice import Speech, Utterance, clean_speech
 
 # Room for MAX_TASKS tasks (about 70 output tokens each) plus the model's own adaptive
@@ -36,6 +48,16 @@ VOICE_RETRIES = 1
 # Server-side refusal fallback: on a policy decline the API re-runs the request on the model's
 # default fallback. On a model without one the request simply runs alone.
 VOICE_BETAS = ["server-side-fallback-2026-07-01"]
+
+
+# A photo or forward read: room for five notes and a follow-up plus adaptive thinking; also the
+# upper bound the budget gate prices (about a tenth of a cent on the cheap model).
+READ_MAX_TOKENS = 4096
+READ_TIMEOUT_S = 45.0
+# The most input tokens one image can cost: the API scales an image down to about 1.15
+# megapixels before reading it, which is about 1,600 tokens; this bound leaves room to spare.
+IMAGE_TOKEN_BOUND = 5000
+Read = TypeVar("Read", WirePhotoRead, WireForwardRead)
 
 
 class ParseError(RuntimeError):
@@ -162,8 +184,92 @@ class ClaudeVoice:
         return Speech(text=text, model=served, usage=usage)
 
 
+class ClaudeReader:
+    """The two intake reads that need understanding: a photo (vision) and a forwarded text (its
+    gist). Each is one structured-output call on the reading model, through the budget gate
+    and the ledger like every other call. Code decides what of the read is filed."""
+
+    def __init__(
+        self,
+        client: AsyncAnthropic,
+        model: str,
+        vision_model: str | None = None,
+        budget: Budget | None = None,
+    ) -> None:
+        self.client = client
+        self.model = model
+        self.vision_model = vision_model or model
+        self.budget = budget
+
+    async def read_photo(self, photo: PhotoIn, context: str) -> PhotoRead:
+        image_chars = int(IMAGE_TOKEN_BOUND * CHARS_PER_TOKEN)
+        estimate = estimate_cost(
+            self.vision_model, len(PHOTO_SYSTEM) + len(context) + image_chars, READ_MAX_TOKENS
+        )
+        content: list[Any] = [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": photo.media_type,
+                    "data": base64.b64encode(photo.data).decode("ascii"),
+                },
+            },
+            {"type": "text", "text": context},
+        ]
+        wire = await self._read(
+            self.vision_model, PHOTO_SYSTEM, content, WirePhotoRead, "vision", estimate
+        )
+        return wire.to_read()
+
+    async def read_forward(self, forward: ForwardIn, context: str) -> ForwardRead:
+        who = f"forwarded from: {forward.sender}\n" if forward.sender else ""
+        text = f"{context}\n{who}message: {json.dumps(clip(forward.text, FORWARD_READ_CHARS))}"
+        estimate = estimate_cost(self.model, len(FORWARD_SYSTEM) + len(text), READ_MAX_TOKENS)
+        wire = await self._read(self.model, FORWARD_SYSTEM, text, WireForwardRead, "gist", estimate)
+        return wire.to_read()
+
+    async def _read(
+        self,
+        model: str,
+        system: str,
+        content: str | list[Any],
+        schema: type[Read],
+        purpose: str,
+        estimate: float,
+    ) -> Read:
+        if self.budget is not None:
+            self.budget.check(model, estimate, "cheap")  # raises BudgetExhaustedError
+        try:
+            response = await self.client.messages.parse(
+                model=model,
+                max_tokens=READ_MAX_TOKENS,
+                system=[{"type": "text", "text": system, "cache_control": {"type": "ephemeral"}}],
+                messages=[{"role": "user", "content": content}],
+                output_config={"effort": "low"},
+                output_format=schema,
+                timeout=READ_TIMEOUT_S,
+            )
+        except (ValidationError, anthropic.APITimeoutError) as exc:
+            # The model ran (or may have) and was billed, but no usage came back.
+            if self.budget is not None:
+                self.budget.record_estimate(model, purpose, estimate)
+            if isinstance(exc, ValidationError):
+                raise ParseError(f"output did not match the schema: {exc}") from exc
+            raise
+        usage = response.usage.model_dump(mode="json", exclude_none=True)
+        if self.budget is not None:
+            self.budget.record(model, purpose, usage)
+        out = response.parsed_output
+        if response.stop_reason != "end_turn" or not isinstance(out, schema):
+            raise ParseError(f"stop_reason={response.stop_reason}")
+        return out
+
+
 # Errors a parse can end in that leave nothing changed and the message to be retried.
 PARSE_FAILURES = (anthropic.APIError, ParseError)
+# Errors a photo or forward read can end in; the intake is then kept without the read.
+READ_FAILURES = (anthropic.APIError, ParseError)
 # Errors a voice call can end in; the reply then falls back to the plain, code-written text.
 VOICE_FAILURES = (anthropic.APIError, VoiceError)
 

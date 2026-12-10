@@ -16,6 +16,8 @@ The push engine makes it write first: a morning note, an evening close and at mo
 a day, decided by code under a hard daily cap and quiet hours.
 It also remembers: "remember that ..." keeps a typed note (person, place, idea, fact,
 decision, feeling), and "what do I know about Raj?" finds it again (see Memory notes).
+And it takes things as life sends them: a shared contact, a location pin, a photo, a forwarded
+message or a quick "idea: ..." each becomes the right notes and any follow-up (see Intake).
 
 The brain is split in two. The deterministic spine (code) owns what exists, the load and
 selection, ranking, the rest-day calendar and money. Claude owns understanding, voice, mood
@@ -32,14 +34,16 @@ second_brain/
            buttons), morning.py (the day's plan), restdays.py (the monthly roll),
            budget.py (prices and the budget rule), fallback.py (reading without Claude),
            notes.py (memory notes: kinds, search terms, how a note reads),
-           voice.py (the brain's persona, ground rules and briefs, and the context block it
-           reads), coaches.py (the easing coach; area coaches plug in here), push.py (the
+           intake.py (what a contact, pin, photo, forward or quick idea becomes, and the
+           photo and forward read schemas), voice.py (the brain's persona, ground rules and
+           briefs, and the context block it reads), coaches.py (the easing coach; area coaches plug in here), push.py (the
            push policy: daily cap, quiet hours, catch-up; and the nudge planner)
   store/   SQLite (WAL, UTC text times): db.py (connect, migrations), repo.py (queries),
            notes.py (memory notes: add_note, recall over FTS5, Undo)
   bot/     dispatch.py (ParsedMessage -> change -> reply, no Telegram), claude.py (the only
-           Claude calls: ClaudeParser reads, ClaudeVoice speaks; plus the recorded-fixture
-           parser), brain.py (context -> voice, with the plain fallbacks), context.py (the
+           Claude calls: ClaudeParser reads, ClaudeVoice speaks, ClaudeReader reads a photo or
+           a forward; plus the recorded-fixture parser), intake.py (contacts, pins, photos and
+           forwards -> notes and follow-ups -> reply, no Telegram), brain.py (context -> voice, with the plain fallbacks), context.py (the
            compact snapshot the voice reads), budget.py (the monthly gate and spend ledger),
            transcribe.py (voice notes to text, locally: ffmpeg + whisper.cpp),
            push.py (the push engine at run time: policy -> compose -> send),
@@ -48,7 +52,7 @@ second_brain/
   inbound.py  push a to-do in from another project (see below)
 migrations/  numbered SQL; 001 creates the MVP tables, 002 the alive-engine spine, 003 the
              push engine (push_log, nudge_log, evening_words), 004 the memory notes and their
-             FTS5 index. Applied versions are kept in schema_migrations, so a lower number
+             FTS5 index, 005 the intake log. Applied versions are kept in schema_migrations, so a lower number
              merged later still runs.
 launchd/     com.sid.second-brain.plist for the Mac
 tests/       pytest, with recorded Claude fixtures in tests/fixtures/
@@ -161,6 +165,10 @@ Telegram, API key, `SB_DB_PATH` and `SB_TZ` settings, `.env.example` lists:
 - `SB_QUIET_HOURS` (default 22:00-08:00): no nudge in this window. The two fixed digests
   keep the times set above, inside it or not.
 - `SB_PUSH_DAILY_CAP` (default 3): the most unasked messages in a local calendar day.
+- `SB_MODEL_VISION` (default: `SB_MODEL_CHEAP`): the model that reads photos.
+- `SB_PHOTO_DIR` (default: a `photos` folder beside `SB_DB_PATH`): where photos are kept.
+- `SB_PHOTO_MAX_MB` (default 5, at most 5, the API's limit for one image): the largest photo
+  it takes; a bigger one is refused with a short reply before it is downloaded.
 
 ## Voice notes (local transcription)
 
@@ -319,12 +327,48 @@ person=..., place=..., resurface_on=..., source=..., facts=...)` and finds them 
 `store.notes.recall(query, kinds=..., project_slug=..., limit=...)`; see
 `second_brain/store/notes.py`.
 
+## Intake: contacts, pins, photos, forwards and ideas
+
+Share it the way it arrives; each becomes atomic typed notes (through `add_note`, so recall
+finds them) and, when it asks for something, one follow-up to-do on the table. Every receipt
+carries one Undo for all of it (notes forgotten, the to-do taken back). Each one is also logged
+as it arrived in `intake_log` (migration 005), with what code extracted and, for a photo, where
+the image is kept.
+
+- A shared contact is a `person` note: the name, phone, and from its vCard the organisation,
+  role, email and website (all in the note's facts). Code only, no model call.
+- A location pin or venue is a `place` note: the venue's name and address when it has them,
+  the coordinates and a map link. Code only, no model call, no geocoding.
+- A photo (or an image sent as a file) is downloaded and kept under `SB_PHOTO_DIR`, then read
+  once by the vision model (`SB_MODEL_VISION`) with his caption. Of the largest sizes Telegram
+  sends it takes the one about 1,600 px across, so a read costs about a tenth of a cent on
+  Haiku. The read fills a flat form: what it is (a business card, whiteboard, receipt,
+  document, screenshot), one line saying what it shows, the card's fields, a few notes, and a
+  follow-up if the photo or caption asks for one. Code decides what is kept: a business card
+  is one `person` note written from the card's fields, other notes only of the kinds a photo
+  can carry (never a feeling), at most 5, and at most one follow-up. The reply starts with
+  `Saw: ...` so a misread is visible. When the read cannot run (the month's budget is spent,
+  the API failed) the photo is still kept and its caption becomes a note.
+- A forwarded text is one note with its gist (the cheap model, one read), tied to the sender
+  Telegram names, with the original text in its facts, plus the follow-up it asks for. A
+  forwarded photo is read as a photo, with the sender kept. Without the read the forwarded text
+  itself is kept as a note.
+- "idea: ..." (or "💡 ...") is an `idea` note, with no model call. A trailing "tomorrow",
+  "next week" or "next month" sets its see-again date. "Make it a task" under it files it as a
+  someday (P4) task in the inbox, once.
+
+Telegram sends no caption with a contact or a pin, so what it is ("that's Raj, the Bhopal
+broker") is the next message, read as a note with the contact or pin in its recent context.
+The reads go through the same budget gate and ledger as every other call (purposes `vision`
+and `gist`). Other code can reuse the pieces: `core.intake` turns a contact, pin, photo read
+or forward read into note drafts, and `bot.intake.Intake` files them.
+
 ## Not built yet
 
 Next for the brain: specialist and area coaches beside the easing one (a physique coach for
 Self & lifestyle, a career coach for Income engines; `core/coaches.py` is where they plug
-in), notes from contacts, pins, photos and forwards, ideas that resurface on their date, and a
-weekly profile written from the notes.
+in), ideas and notes that resurface on their date (the date is stored, nothing brings them
+back yet), PDFs and other files, and a weekly profile written from the notes.
 
 Later slices: weekly load (Monday prompt, carryover, Sunday report and review), tunables from
 Telegram (push times, quiet hours, fewer nudges), buckets view, backups, Goals mirroring.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import html
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 
@@ -50,6 +51,10 @@ Finish: "done 41", "done the dentist thing", or just "done".
   and "undo" (your last change, within 10 minutes).
 Remember: "remember that the forex licence costs 15 lakh", "note: Raj is the Bhopal broker".
   Each note gets an Undo. Ask later: "what do I know about Raj?", "where was that plot?".
+Share things too: a contact (kept as a person), a location pin (a place), a photo of a card,
+  whiteboard or receipt (I read it and keep what matters, plus a to-do if it asks for one), or
+  a forwarded message (its gist, under who sent it). "idea: ..." keeps an idea; add "next week"
+  to see it again.
 Talk to me: "why these?", "how am I doing today?", "what have I spent this month?",
   or just tell me how you're feeling. Low day? Say so, and we'll start slow.
 Mood: "I'm fried", "feeling sharp", or /mood. It lasts 3 hours and shapes what I show you.
@@ -116,6 +121,26 @@ def noted_text(notes: list[Note]) -> str:
         return f"Noted: {notes[0].text} ({note_tags(notes[0])})"
     lines = [f"Noted {len(notes)} things:"]
     lines.extend(f"- {n.text} ({note_tags(n)})" for n in notes)
+    return "\n".join(lines)
+
+
+def intake_receipt(
+    head: str | None, notes: list[Note], item: Item | None, extra: Sequence[str] = ()
+) -> str:
+    """The receipt for a contact, pin, photo or forward: what was saved, the notes kept, the
+    follow-up filed, then any hint.
+
+        Saved Raj Mehta as a person.
+        Noted: Raj Mehta, broker at Acme Realty; phone +91 98765 43210 (person)
+        To do: #12 Call Raj about the plot, in inbox · by Thu 17 Dec
+    """
+    lines = [f"{head}."] if head else []
+    if notes:
+        lines.append(noted_text(notes))
+    if item is not None:
+        due = f" · by {long_day(item.soft_deadline)}" if item.soft_deadline else ""
+        lines.append(f"To do: #{item.id} {item.title}, in {item.project_slug}{due}")
+    lines.extend(e for e in extra if e)
     return "\n".join(lines)
 
 
