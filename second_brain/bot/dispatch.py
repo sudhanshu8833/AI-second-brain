@@ -55,6 +55,7 @@ from second_brain.core.parse import (
     build_system_prompt,
     build_user_turn,
 )
+from second_brain.core.push import SNOOZE_DAYS, NudgeResponse
 from second_brain.core.rank import AskFilter, compose_slice
 from second_brain.core.render import (
     CHITCHAT_TEXT,
@@ -114,6 +115,15 @@ _FILLER_WORDS = frozenset(
 THAT_MINUTES = 30
 # Intents that a low day turns into the easing coach: him talking, not acting on an item.
 EASE_INTENTS = frozenset({"talk", "mood", "ask", "help"})
+# The op of a message the bot sends unasked: there is no inbound message it answers.
+PUSH_OP = 0
+# The evening close asks how today was, in a word; each word's plain line back.
+EVENING_WORDS: dict[str, str] = {
+    "great": "Great day, logged. Enjoy the evening.",
+    "good": "Good day, logged. Rest well.",
+    "meh": "Meh, logged. Tomorrow is a fresh table.",
+    "rough": "Rough one, logged. Thanks for telling me; go easy on yourself tonight.",
+}
 # Said when the coach cannot speak (the month's budget is spent or the API failed).
 GENTLE_TEXT = (
     "That sounds like a heavy start. Let's go slowly today: water, some daylight, and the "
@@ -314,6 +324,8 @@ class Dispatcher:
         parts = data.split(":")
         verb, args = parts[0], parts[1:]
         try:
+            if verb == "eve":
+                return await self._evening_word(args[0], now, op)
             return self._tap(verb, args, now, op)
         except (ValueError, IndexError):
             log.warning("bad callback data %r", data)
@@ -636,9 +648,22 @@ class Dispatcher:
         return [voiced_reply(said.text, listing.text, listing.buttons, fold=False)]
 
     def _plan_shown(self, now: datetime) -> bool:
-        """Today's plan was shown as a list (a slow start makes one without showing it)."""
+        """Today's plan was shown as a list (a slow start makes one without showing it). A plan
+        made for the morning push counts only once the push went out."""
+        today = local_date(now, self.store.tz)
+        stored = self.store.plan_for(today)
+        if stored is None or stored.get("shown", True) is False:
+            return False
+        return not stored.get("pushed") or "morning" in self.store.pushes_sent(today)
+
+    def plan_seen(self, now: datetime) -> bool:
+        """He asked for today's plan himself and saw it, so a morning note would repeat it."""
         stored = self.store.plan_for(local_date(now, self.store.tz))
-        return stored is not None and stored.get("shown", True) is not False
+        return (
+            stored is not None
+            and stored.get("shown", True) is not False
+            and not stored.get("pushed")
+        )
 
     def _plan(self, now: datetime) -> DayPlan:
         """plan_day on today's store: the spine alone decides the day."""
@@ -656,7 +681,9 @@ class Dispatcher:
             assigned_this_week=self.store.assigned_ids(self.store.week_of(now)),
         )
 
-    def _show_plan(self, plan: DayPlan, now: datetime, op: int, *, shown: bool) -> NumberedSlice:
+    def _show_plan(
+        self, plan: DayPlan, now: datetime, op: int, *, shown: bool, pushed: bool = False
+    ) -> NumberedSlice:
         """Store and render the plan. Shown, its numbers become the live list and what it lists
         counts as surfaced. Made but not shown (the slow start the coach eases him into), it
         leaves the list he last saw alone, so its numbers keep meaning what he saw."""
@@ -664,6 +691,8 @@ class Dispatcher:
         payload = plan.to_payload()
         if not shown:
             payload["shown"] = False
+        if pushed:
+            payload["pushed"] = True
         self.store.save_plan(today, plan.mode, payload, now)
         open_n = sum(1 for i in self.store.open_items() if i.project_active)
         rendered = render_day(plan, now, today, open_n)
@@ -681,19 +710,26 @@ class Dispatcher:
         return rendered
 
     async def today(
-        self, now: datetime, op: int, brain: Brain | None = None, message: str | None = None
+        self,
+        now: datetime,
+        op: int,
+        brain: Brain | None = None,
+        message: str | None = None,
+        *,
+        pushed: bool = False,
     ) -> list[Reply]:
         """The day's plan (plan_day), stored with its reasons, numbered for picking.
 
         With the brain, the plan is spoken as a short morning note and the plain list is
         folded underneath; without it, or when the voice cannot speak, the plain list alone.
+        `pushed`: the morning push is sending it unasked (op is then PUSH_OP).
         """
         plan = self._plan(now)
-        rendered = self._show_plan(plan, now, op, shown=True)
+        rendered = self._show_plan(plan, now, op, shown=True, pushed=pushed)
         buttons = habit_buttons(plan.habits)
         if brain is None:
             return [Reply(rendered.text, buttons)]
-        said = await brain.morning(now, op, self.state.live_slice(now), message)
+        said = await brain.morning(now, op, self.state.live_slice(now), message, pushed=pushed)
         if said.text is not None:
             return [voiced_reply(said.text, rendered.text, buttons)]
         plain = f"{rendered.text}\n{PLAIN_BUDGET_NOTE}" if said.budget else rendered.text
@@ -1252,6 +1288,8 @@ class Dispatcher:
             return [self._set_mood(energy, None, f"tap:{energy}", now)]
         if verb == "habit":
             return [self._habit_done(int(args[0]), now)]
+        if verb == "nudge":
+            return [self._nudge_tap(int(args[0]), args[1], now, op)]
 
         item = self.store.get_item(int(args[0]))
         if item is None:
@@ -1289,6 +1327,50 @@ class Dispatcher:
         if verb == "defer":
             return [self._defer(item, None, now, op)]
         raise ValueError(verb)
+
+    def _nudge_tap(self, nudge_id: int, action: str, now: datetime, op: int) -> Reply:
+        """Start, Done, Snooze or Drop under a nudge: the change, and his answer logged."""
+        found = self.store.nudge(nudge_id)
+        if found is None:
+            return Reply("That nudge is out of date.")
+        item_id, _ = found
+        item = self.store.get_item(item_id)
+        if item is None:
+            return Reply("That item no longer exists.")
+        if action == "snooze":
+            until = local_date(now, self.store.tz) + timedelta(days=SNOOZE_DAYS)
+            self.store.respond_to_nudge(nudge_id, "snooze", now, snooze_until=until)
+            return Reply(
+                f"Snoozed. I'll leave #{item.id} {item.title} alone until {long_day(until)}."
+            )
+        response: NudgeResponse
+        if action == "start":
+            self._end_coaching()
+            reply, response = self._start(item, now, op), "start"
+        elif action == "done":
+            self._end_coaching()
+            reply, response = self._close(item, now, op), "done"
+        elif action == "drop":
+            reply, response = self._drop(item, now, op), "drop"
+        else:
+            raise ValueError(action)
+        self.store.respond_to_nudge(nudge_id, response, now)
+        return reply
+
+    async def _evening_word(self, word: str, now: datetime, op: int) -> list[Reply]:
+        """His one word for the day, from the evening close: logged, and one line back."""
+        if word not in EVENING_WORDS:
+            raise ValueError(word)
+        self.store.log_evening_word(local_date(now, self.store.tz), word, now)
+        plain = Reply(EVENING_WORDS[word])
+        if self.brain is None:
+            return [plain]
+        action = (
+            f'He tapped "{word}" as his one word for today, answering your evening close; code '
+            "logged it. Say one warm line back to that word, and stop: no next step, no plan, no "
+            "question."
+        )
+        return await self._talk(f"(tapped: {word})", now, op, self.brain, action, plain)
 
     def _habit_done(self, habit_id: int, now: datetime) -> Reply:
         habit = self.store.habit_by_id(habit_id)

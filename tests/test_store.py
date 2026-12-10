@@ -27,13 +27,16 @@ TABLES = {
     "rest_days",
     "daily_plans",
     "spend_ledger",
+    "push_log",
+    "nudge_log",
+    "evening_words",
 }
 
 
 def test_migration_creates_every_table_and_is_idempotent(tmp_path: Path) -> None:
     conn = connect(tmp_path / "x.sqlite")
-    assert migrate(conn) == 2
-    assert migrate(conn) == 2
+    assert migrate(conn) == 3
+    assert migrate(conn) == 3
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert names >= TABLES
     assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
@@ -152,7 +155,7 @@ def test_migration_002_keeps_an_existing_project_and_gives_it_its_area(tmp_path:
         "INSERT INTO projects (slug, title, importance, created_at, updated_at)"
         " VALUES ('dsa', 'My DSA grind', 5, 'x', 'x')"
     )
-    assert migrate(conn) == 2
+    assert migrate(conn) == 3
     store = Store(conn, IST)
     dsa = store.project_by_slug("dsa")
     assert dsa is not None and (dsa.title, dsa.importance, dsa.area_slug) == (

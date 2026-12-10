@@ -12,6 +12,8 @@ Status: MVP (dump, ask, close, mood), phase 1 of the alive engine (the four focu
 the day's plan, rest days, to-dos pushed in from other projects, the monthly Claude budget)
 and phase 2, the brain: it tells a task from talk before filing anything, answers in chat
 from a compact context, voices the morning, and eases him in on a low day with a coach.
+The push engine makes it write first: a morning note, an evening close and at most one nudge
+a day, decided by code under a hard daily cap and quiet hours.
 
 The brain is split in two. The deterministic spine (code) owns what exists, the load and
 selection, ranking, the rest-day calendar and money. Claude owns understanding, voice, mood
@@ -28,17 +30,20 @@ second_brain/
            buttons), morning.py (the day's plan), restdays.py (the monthly roll),
            budget.py (prices and the budget rule), fallback.py (reading without Claude),
            voice.py (the brain's persona, ground rules and briefs, and the context block it
-           reads), coaches.py (the easing coach; area coaches plug in here)
+           reads), coaches.py (the easing coach; area coaches plug in here), push.py (the
+           push policy: daily cap, quiet hours, catch-up; and the nudge planner)
   store/   SQLite (WAL, UTC text times): db.py (connect, migrations), repo.py (queries)
   bot/     dispatch.py (ParsedMessage -> change -> reply, no Telegram), claude.py (the only
            Claude calls: ClaudeParser reads, ClaudeVoice speaks; plus the recorded-fixture
            parser), brain.py (context -> voice, with the plain fallbacks), context.py (the
            compact snapshot the voice reads), budget.py (the monthly gate and spend ledger),
            transcribe.py (voice notes to text, locally: ffmpeg + whisper.cpp),
+           push.py (the push engine at run time: policy -> compose -> send),
            handlers.py (python-telegram-bot)
-  jobs/    scheduled jobs: the rest-day roll just after midnight
+  jobs/    scheduled jobs: the rest-day roll just after midnight, the push tick every minute
   inbound.py  push a to-do in from another project (see below)
-migrations/  numbered SQL; 001 creates the MVP tables, 002 the alive-engine spine
+migrations/  numbered SQL; 001 creates the MVP tables, 002 the alive-engine spine, 003 the
+             push engine (push_log, nudge_log, evening_words)
 launchd/     com.sid.second-brain.plist for the Mac
 tests/       pytest, with recorded Claude fixtures in tests/fixtures/
 ```
@@ -81,7 +86,10 @@ The current fixtures are hand-authored in the recorder's format. To replace them
 responses, run the bot with `SB_RECORD_FIXTURES=data/parse_fixtures.jsonl` and copy the
 lines you want into the fixture file.
 
-## Run on the Mac
+## Run on the Mac, always on
+
+The bot writes first at set times, so it has to be awake then. It stays on the Mac: launchd
+keeps the process alive and `caffeinate` keeps the Mac from sleeping while it runs.
 
 1. Create the bot with BotFather and find your chat id.
 2. `git clone` to `/Users/sid/second-brain`, create the venv as above (`pip install -e .`).
@@ -90,6 +98,40 @@ lines you want into the fixture file.
 5. Optional, for voice notes: install whisper.cpp and a model (next section).
 
 `.env`, `data/` and `backups/` are gitignored. Logs go to `data/second-brain.log`.
+
+`launchd/com.sid.second-brain.plist` is a LaunchDaemon that runs as `sid`: it starts at boot,
+keeps running after logout, and is restarted by launchd if it exits (`KeepAlive`). It runs the
+bot under `caffeinate -i -s`, which holds two power assertions for exactly as long as the bot
+runs: no idle sleep, and no system sleep while on mains power. `pmset -g assertions` shows
+them. What it cannot beat, and the backstops:
+
+- Closing the lid sleeps a MacBook anyway (unless an external display is attached), and on
+  battery only idle sleep is held off. A missed morning note goes out on the first tick after
+  the Mac wakes, until noon.
+- To wake the Mac for the morning even from sleep, schedule a daily wake a few minutes early:
+  `sudo pmset repeat wakeorpoweron MTWRFSU 06:55:00` (`pmset -g sched` shows it,
+  `sudo pmset repeat cancel` removes it).
+- After a reboot with FileVault on, nothing runs until the disk is unlocked at the login
+  screen.
+
+Only one process may poll the bot token. Stop any copy started by hand before installing the
+daemon (and `launchctl bootout` the daemon before running one by hand).
+
+On a server the code and `.env` are the same; only the runner differs. A systemd unit
+(`/etc/systemd/system/second-brain.service`) does what the plist does, minus `caffeinate`:
+
+```
+[Service]
+User=sid
+WorkingDirectory=/home/sid/second-brain
+EnvironmentFile=/home/sid/second-brain/.env
+ExecStart=/home/sid/second-brain/.venv/bin/python -m second_brain
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
+```
 
 Configuration is the environment only, and the same `.env` is meant to be copied verbatim
 to a server; only the process runner differs (launchd here, systemd there). Besides the
@@ -106,6 +148,13 @@ Telegram, API key, `SB_DB_PATH` and `SB_TZ` settings, `.env.example` lists:
   coach. When the deep share of the cap is used up the coach speaks with the cheap model.
 - `SB_CAPTAIN_NAME` (default empty): what the brain calls him. Empty means his Telegram
   first name.
+- `SB_PUSH_ENABLED` (default 1): the push engine. 0 means nothing is ever sent unasked.
+- `SB_MORNING_AT` (default 07:00, before 12:00), `SB_NUDGE_AT` (13:00) and `SB_EVENING_AT`
+  (21:00): local times of the morning note, the start of the nudge window and the evening
+  close (which also ends the nudge window).
+- `SB_QUIET_HOURS` (default 22:00-08:00): no nudge in this window. The two fixed digests
+  keep the times set above, inside it or not.
+- `SB_PUSH_DAILY_CAP` (default 3): the most unasked messages in a local calendar day.
 
 ## Voice notes (local transcription)
 
@@ -155,6 +204,36 @@ When the voice cannot speak (the cap is reached, or the API fails) every reply f
 the plain text: the plan as a list, the filing receipts, the Phase 1 lines. When the cap is
 reached before a message is even read, the bot behaves exactly as Phase 1 did without
 Claude, and says so.
+
+## The bot writes first
+
+Code decides whether, when and what to send unasked (`core/push.py`); Claude only words the
+one message code chose, through the same budget gate and ledger as every other call, and the
+plain text goes out when it cannot speak. A tick every minute asks the policy what is due, so
+a restart never sends anything twice and a machine that slept catches up.
+
+- Morning note at `SB_MORNING_AT`: the day's plan, voiced, exactly as "what's on my table"
+  gives it (reply with a number to start one). On a rest day, the rest note. Missed (the Mac
+  was asleep or off), it goes out once when the bot next runs, until local noon. Not sent if
+  he already asked for the day's plan.
+- Evening close at `SB_EVENING_AT` (or up to two hours later if missed): a short wrap of the
+  day, the habits still open as buttons, and "how was today, in a word?" with four word
+  buttons (great, good, meh, rough). The word is stored per day and answered with one line.
+- At most one nudge a day, between `SB_NUDGE_AT` and the evening close, outside quiet hours,
+  and not while he was active in the chat in the last hour. The planner picks one open item:
+  due today or overdue (a follow-up), due tomorrow, or important and forgotten (stale for its
+  priority and untouched for a week). Never the same item twice in a week. Buttons: Start,
+  Done, Snooze 3 days, Drop. Every nudge and its answer is logged in `nudge_log`; one never
+  answered by the end of its day counts as ignored (or "acted" if he touched the item some
+  other way), and a kind ignored twice in a row is demoted, so it only goes out when nothing
+  else qualifies.
+- Hard limits, in code: `SB_PUSH_DAILY_CAP` unasked messages a day (default 3), no nudge in
+  quiet hours, and on a rest day only the rest note.
+
+Why this shape: batching notifications into a few fixed times a day improved attention and
+well-being where an hourly trickle did not (Fitz et al. 2019), and Duolingo's reminders work as
+one conditional message a day with templates demoted when ignored. The three a day cost about
+$0.002 together on Haiku, well under $0.10 a month.
 
 ## Pushing a to-do in from another project
 
@@ -218,8 +297,8 @@ shows them ahead of time; the plan reveals one that morning.
 
 Next for the brain: specialist and area coaches beside the easing one (a physique coach for
 Self & lifestyle, a career coach for Income engines; `core/coaches.py` is where they plug
-in), the proactive morning ping (the bot writing first), and longer-term memory notes.
+in), and longer-term memory notes.
 
-Later slices: weekly load (Monday prompt, carryover, Sunday report), forgotten nudges in
-messages, tunables from Telegram, search, buckets view, backups, Goals mirroring, the VPS
-move.
+Later slices: weekly load (Monday prompt, carryover, Sunday report and review), tunables from
+Telegram (push times, quiet hours, fewer nudges), search, buckets view, backups, Goals
+mirroring.

@@ -30,7 +30,10 @@ class Reply:
 
 HELP_TEXT = """\
 I'm your second brain. I keep your to-dos, projects and dreams, and every day I help you pick
-the few that matter. I never start anything on my own.
+the few that matter. I never change anything on my own.
+
+I write first a few times a day at most: your plan in the morning, a short close in the
+  evening, and now and then one nudge about something due or forgotten, with buttons.
 
 Your day: "what's on my table" (or /today) walks you through today's plan: your daily habits
   plus about 3 tasks from at most 2 work areas. A few days a month are rest days.
@@ -347,3 +350,40 @@ def render_day(plan: DayPlan, now: datetime, today: date, open_n: int) -> Number
     if hints:
         lines += ["", " ".join(hints)]
     return NumberedSlice(text="\n".join(lines), numbered=numbered)
+
+
+def nudge_buttons(nudge_id: int) -> list[list[Button]]:
+    """Under a nudge: act on it now, or put it off, or let it go."""
+    return [
+        [Button("Start", f"nudge:{nudge_id}:start"), Button("Done", f"nudge:{nudge_id}:done")],
+        [
+            Button("Snooze 3 days", f"nudge:{nudge_id}:snooze"),
+            Button("Drop", f"nudge:{nudge_id}:drop"),
+        ],
+    ]
+
+
+def nudge_text(item: Item, reason: str) -> str:
+    """A nudge in plain words, for when the voice cannot speak."""
+    return f"A nudge: #{item.id} {item.title} is {reason}. Worth a few minutes today?"
+
+
+def evening_buttons(habits_open: list[Habit], words: list[str]) -> list[list[Button]]:
+    """The open habits to tick, then the day's word."""
+    return [
+        *habit_buttons(habits_open),
+        [Button(w.capitalize(), f"eve:{w}") for w in words],
+    ]
+
+
+def evening_text(done_titles: list[str], habits_open: list[Habit]) -> str:
+    """The evening close in plain words, for when the voice cannot speak."""
+    lines = ["Closing the day."]
+    if done_titles:
+        lines.append(f"Done today: {', '.join(done_titles)}.")
+    else:
+        lines.append("Nothing closed today, and that's allowed.")
+    if habits_open:
+        lines.append(f"Habits still open: {', '.join(h.title for h in habits_open)}.")
+    lines.append("How was today, in a word?")
+    return "\n".join(lines)

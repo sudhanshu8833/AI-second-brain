@@ -24,6 +24,7 @@ from second_brain.core.model import (
     Project,
     Status,
 )
+from second_brain.core.push import NudgeKind, NudgeRecord, NudgeResponse, PushKind
 from second_brain.core.restdays import month_key, roll_rest_days
 from second_brain.core.timeutil import from_db, iso_week, local_date, to_db
 
@@ -698,3 +699,97 @@ class Store:
             (month,),
         )
         return [SpendLine(r["purpose"], int(r["calls"]), float(r["usd"])) for r in rows]
+
+    # -- the push engine ----------------------------------------------------------------
+
+    def pushes_sent(self, day: date) -> set[PushKind]:
+        """The kinds of unasked message already sent on local `day`."""
+        rows = self.conn.execute("SELECT kind FROM push_log WHERE day = ?", (day.isoformat(),))
+        return {cast(PushKind, r[0]) for r in rows}
+
+    def record_push(self, day: date, kind: PushKind, now: datetime) -> None:
+        self.conn.execute(
+            "INSERT INTO push_log (day, kind, at) VALUES (?, ?, ?)",
+            (day.isoformat(), kind, to_db(now)),
+        )
+
+    def last_inbound_at(self) -> datetime | None:
+        """When he last wrote or tapped anything."""
+        row = self.conn.execute("SELECT MAX(at) FROM messages WHERE direction = 'in'").fetchone()
+        return from_db(row[0]) if row and row[0] else None
+
+    def record_nudge(self, item_id: int, kind: NudgeKind, day: date, now: datetime) -> int:
+        cur = self.conn.execute(
+            "INSERT INTO nudge_log (day, at, kind, item_id) VALUES (?, ?, ?, ?)",
+            (day.isoformat(), to_db(now), kind, item_id),
+        )
+        return int(cur.lastrowid or 0)
+
+    def forget_nudge(self, nudge_id: int) -> None:
+        """A nudge that never reached him (the send failed) is not part of the log."""
+        self.conn.execute("DELETE FROM nudge_log WHERE id = ?", (nudge_id,))
+
+    def nudge(self, nudge_id: int) -> tuple[int, NudgeRecord] | None:
+        """(item_id, record) of one nudge."""
+        row = self.conn.execute("SELECT * FROM nudge_log WHERE id = ?", (nudge_id,)).fetchone()
+        return (int(row["item_id"]), _row_to_nudge(row)) if row else None
+
+    def nudge_history(self, since: date) -> list[NudgeRecord]:
+        rows = self.conn.execute(
+            "SELECT * FROM nudge_log WHERE day >= ? ORDER BY day, id", (since.isoformat(),)
+        )
+        return [_row_to_nudge(r) for r in rows]
+
+    def respond_to_nudge(
+        self,
+        nudge_id: int,
+        response: NudgeResponse,
+        now: datetime,
+        snooze_until: date | None = None,
+    ) -> None:
+        """His answer to a nudge. A tap always wins, even over 'ignored' set the day after."""
+        self.conn.execute(
+            "UPDATE nudge_log SET response = ?, responded_at = ?, snooze_until = ? WHERE id = ?",
+            (
+                response,
+                to_db(now),
+                snooze_until.isoformat() if snooze_until else None,
+                nudge_id,
+            ),
+        )
+
+    def resolve_nudges(self, today: date, now: datetime) -> int:
+        """Close the nudges of past days he never tapped: 'acted' if he touched the item some
+        other way after the nudge (started, closed or edited it by text), else 'ignored'."""
+        cur = self.conn.execute(
+            "UPDATE nudge_log SET responded_at = ?, response = CASE WHEN"
+            " (SELECT last_touched_at FROM items WHERE items.id = nudge_log.item_id) > nudge_log.at"
+            " THEN 'acted' ELSE 'ignored' END"
+            " WHERE response IS NULL AND day < ?",
+            (to_db(now), today.isoformat()),
+        )
+        return cur.rowcount
+
+    def log_evening_word(self, day: date, word: str, now: datetime) -> None:
+        self.conn.execute(
+            "INSERT INTO evening_words (day, word, at) VALUES (?, ?, ?)"
+            " ON CONFLICT(day) DO UPDATE SET word = excluded.word, at = excluded.at",
+            (day.isoformat(), word, to_db(now)),
+        )
+
+    def evening_word(self, day: date) -> str | None:
+        row = self.conn.execute(
+            "SELECT word FROM evening_words WHERE day = ?", (day.isoformat(),)
+        ).fetchone()
+        return str(row[0]) if row else None
+
+
+def _row_to_nudge(row: sqlite3.Row) -> NudgeRecord:
+    snooze = row["snooze_until"]
+    return NudgeRecord(
+        item_id=int(row["item_id"]),
+        kind=cast(NudgeKind, row["kind"]),
+        day=date.fromisoformat(row["day"]),
+        response=cast(NudgeResponse | None, row["response"]),
+        snooze_until=date.fromisoformat(snooze) if snooze else None,
+    )

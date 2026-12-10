@@ -7,15 +7,20 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
+
+from second_brain.core.push import CATCH_UP_UNTIL, PushPolicy, Window
 
 # The everyday voice (filing every message) and the one kept for rare deep moments.
 DEFAULT_MODEL_CHEAP = "claude-haiku-5-5"
 DEFAULT_MODEL_DEEP = "claude-opus-5-5"
 DEFAULT_MONTHLY_BUDGET_USD = 20.0
 DEFAULT_VOICE_MAX_SECONDS = 180
+_TRUE = frozenset({"1", "true", "yes", "on"})
+_FALSE = frozenset({"0", "false", "no", "off"})
 
 
 class ConfigError(RuntimeError):
@@ -46,6 +51,10 @@ class Config(StoreConfig):
     whisper_model: str = ""
     # Longest voice note it will transcribe, in seconds.
     voice_max_seconds: int = DEFAULT_VOICE_MAX_SECONDS
+    # The push engine: the bot writes first (morning note, evening close, one nudge a day).
+    # Off: nothing is ever sent unasked.
+    push_enabled: bool = True
+    push: PushPolicy = field(default_factory=PushPolicy)
 
 
 def _required(env: Mapping[str, str], name: str) -> str:
@@ -57,6 +66,63 @@ def _required(env: Mapping[str, str], name: str) -> str:
 
 def _optional(env: Mapping[str, str], name: str, default: str) -> str:
     return env.get(name, "").strip() or default
+
+
+def _clock(env: Mapping[str, str], name: str, default: time) -> time:
+    raw = env.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return time.fromisoformat(raw)
+    except ValueError as exc:
+        raise ConfigError(f"{name} must be a local time like 07:00") from exc
+
+
+def _flag(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in _TRUE:
+        return True
+    if raw in _FALSE:
+        return False
+    raise ConfigError(f"{name} must be 1 or 0 (true/false, yes/no, on/off)")
+
+
+def load_push_policy(env: Mapping[str, str]) -> PushPolicy:
+    """SB_MORNING_AT, SB_EVENING_AT, SB_NUDGE_AT, SB_QUIET_HOURS and SB_PUSH_DAILY_CAP."""
+    default = PushPolicy()
+    quiet = default.quiet
+    quiet_raw = env.get("SB_QUIET_HOURS", "").strip()
+    if quiet_raw:
+        start, sep, end = quiet_raw.partition("-")
+        try:
+            if not sep:
+                raise ValueError(quiet_raw)
+            quiet = Window(time.fromisoformat(start.strip()), time.fromisoformat(end.strip()))
+        except ValueError as exc:
+            raise ConfigError("SB_QUIET_HOURS must be a local window like 22:00-08:00") from exc
+    cap_raw = env.get("SB_PUSH_DAILY_CAP", "").strip() or str(default.daily_cap)
+    try:
+        cap = int(cap_raw)
+    except ValueError as exc:
+        raise ConfigError("SB_PUSH_DAILY_CAP must be a whole number of messages") from exc
+    if cap < 0:
+        raise ConfigError("SB_PUSH_DAILY_CAP must not be negative")
+    policy = PushPolicy(
+        morning_at=_clock(env, "SB_MORNING_AT", default.morning_at),
+        evening_at=_clock(env, "SB_EVENING_AT", default.evening_at),
+        nudge_at=_clock(env, "SB_NUDGE_AT", default.nudge_at),
+        quiet=quiet,
+        daily_cap=cap,
+    )
+    if policy.morning_at >= CATCH_UP_UNTIL:
+        raise ConfigError(
+            "SB_MORNING_AT must be before 12:00 (a missed morning is caught up until noon)"
+        )
+    if policy.nudge_at >= policy.evening_at:
+        raise ConfigError("SB_NUDGE_AT must be before SB_EVENING_AT (the nudge window closes then)")
+    return policy
 
 
 def load_store_config(env: Mapping[str, str] | None = None) -> StoreConfig:
@@ -103,4 +169,6 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         whisper_bin=source.get("SB_WHISPER_BIN", "").strip(),
         whisper_model=source.get("SB_WHISPER_MODEL", "").strip(),
         voice_max_seconds=voice_max,
+        push_enabled=_flag(source, "SB_PUSH_ENABLED", True),
+        push=load_push_policy(source),
     )
