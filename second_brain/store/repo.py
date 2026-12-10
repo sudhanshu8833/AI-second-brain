@@ -970,12 +970,12 @@ class Store:
             (week, to_db(now), body, text),
         )
 
-    def latest_profile(self) -> tuple[str, str] | None:
-        """(ISO week, text) of the newest profile."""
+    def latest_profile(self) -> tuple[str, str, str] | None:
+        """(ISO week, text, JSON body) of the newest profile."""
         row = self.conn.execute(
-            "SELECT week, text FROM profiles ORDER BY week DESC LIMIT 1"
+            "SELECT week, text, body FROM profiles ORDER BY week DESC LIMIT 1"
         ).fetchone()
-        return (str(row[0]), str(row[1])) if row else None
+        return (str(row[0]), str(row[1]), str(row[2])) if row else None
 
     def profile_pins(self) -> list[tuple[int, str]]:
         """His own profile lines, oldest first: (id, text)."""

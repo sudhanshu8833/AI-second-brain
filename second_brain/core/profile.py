@@ -34,12 +34,13 @@ THEME_MIN_CHARS = 4
 PROFILE_CHARS = 2200
 # Words that say nothing about him on their own.
 _FLAT_WORDS_TEXT = """
-    actually again always another around back because better bit cost costs day days decided
-    done doing dont every feel feeling felt going gonna good great idea ideas just keep kind
-    later like little lot make maybe month much need needs next nothing really right same
-    should since some still sure take than that them then there these thing think this those
-    time today told tomorrow want wants week weeks well what when where which while will
-    with would year years
+    about actually after again also always another around back because been before better
+    bit cost costs day days decided doing done dont every feel feeling felt from going gonna
+    good great have idea ideas into just keep kind later like little lot make many maybe
+    month much near need needs next nothing only over really right same should since some
+    still sure take than that them then there these thing think this those time today told
+    tomorrow until very want wants week weeks well what when where which while will with
+    would year years
 """
 _FLAT_WORDS = frozenset(_FLAT_WORDS_TEXT.split())
 
@@ -71,11 +72,30 @@ class Profile:
     decisions: list[str] = field(default_factory=list)
     ideas: list[str] = field(default_factory=list)
     habits: list[tuple[str, int]] = field(default_factory=list)  # (habit, days done in window)
-    feelings: str = ""
+    feelings: str = ""  # the summary line, worded for the voice
+    feelings_to_him: str = ""  # the same, worded for him
     notes_total: int = 0
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
+
+    @classmethod
+    def from_json(cls, body: str) -> Profile:
+        raw = json.loads(body)
+        return cls(
+            built_on=raw["built_on"],
+            pins=list(raw.get("pins", [])),
+            focus=[Focus(**f) for f in raw.get("focus", [])],
+            people=[Mention(**m) for m in raw.get("people", [])],
+            places=[Mention(**m) for m in raw.get("places", [])],
+            themes=list(raw.get("themes", [])),
+            decisions=list(raw.get("decisions", [])),
+            ideas=list(raw.get("ideas", [])),
+            habits=[(str(h), int(d)) for h, d in raw.get("habits", [])],
+            feelings=raw.get("feelings", ""),
+            feelings_to_him=raw.get("feelings_to_him", ""),
+            notes_total=int(raw.get("notes_total", 0)),
+        )
 
 
 def _quote(text: str, limit: int = QUOTE_CHARS) -> str:
@@ -140,6 +160,7 @@ def build_profile(
     areas: Sequence[Area],
     habits: Sequence[tuple[str, int]] = (),
     feelings: str = "",
+    feelings_to_him: str = "",
     pins: Sequence[str] = (),
 ) -> Profile:
     """`notes`: his active notes; `activity`: project slug -> what happened on it lately (item
@@ -184,46 +205,57 @@ def build_profile(
         ideas=latest("idea"),
         habits=[(h, d) for h, d in habits],
         feelings=feelings,
+        feelings_to_him=feelings_to_him,
         notes_total=len(notes),
     )
 
 
-def render_profile(p: Profile) -> str:
-    """The compact block the voice reads: facts, one per line, his own lines first."""
-    lines: list[str] = [f"(Built {p.built_on} from {p.notes_total} notes and his last 4 weeks.)"]
+def render_profile(p: Profile, *, to_him: bool = False) -> str:
+    """The compact block the voice reads: facts, one per line, his own lines first. `to_him`:
+    worded for the captain himself (/profile), with his own lines numbered for "drop N"."""
+    his, he = ("your", "you") if to_him else ("his", "he")
+    talks = "talk" if to_him else "talks"
+    lines: list[str] = [f"(Built {p.built_on} from {p.notes_total} notes and {his} last 4 weeks.)"]
     if p.pins:
-        lines.append("He told you directly (these outrank anything below):")
-        lines.extend(f"  - {pin}" for pin in p.pins)
+        if to_him:
+            lines.append("Your own lines (these outrank anything below):")
+            lines.extend(f"  {n}. {pin}" for n, pin in enumerate(p.pins, start=1))
+        else:
+            lines.append("He told you directly (these outrank anything below):")
+            lines.extend(f"  - {pin}" for pin in p.pins)
     if p.focus:
         parts = [
-            f"{f.title}{f' ({f.area})' if f.area else ''}, {f.activity} things" for f in p.focus
+            f"{f.title}{f' ({f.area})' if f.area else ''}, {f.activity} "
+            f"thing{'s' if f.activity != 1 else ''}"
+            for f in p.focus
         ]
-        lines.append("Where his time went lately, busiest first: " + "; ".join(parts) + ".")
+        lines.append(f"Where {his} time went lately, busiest first: " + "; ".join(parts) + ".")
     else:
-        lines.append("Where his time went lately: nothing recorded on his projects yet.")
+        lines.append(f"Where {his} time went lately: nothing recorded on {his} projects yet.")
     if p.people:
-        lines.append("People he talks about:")
+        lines.append(f"People {he} {talks} about:")
         lines.extend(
             f"  - {m.name} ({m.notes} note{'s' if m.notes != 1 else ''}, last {m.last}): {m.latest}"
             for m in p.people
         )
     if p.places:
-        lines.append("Places he talks about:")
+        lines.append(f"Places {he} {talks} about:")
         lines.extend(f"  - {m.name} (last {m.last}): {m.latest}" for m in p.places)
     if p.themes:
-        lines.append("Words that keep coming up in his notes: " + ", ".join(p.themes) + ".")
+        lines.append(f"Words that keep coming up in {his} notes: " + ", ".join(p.themes) + ".")
     if p.decisions:
-        lines.append("His latest decisions: " + " | ".join(p.decisions))
+        lines.append(f"{his.capitalize()} latest decisions: " + " | ".join(p.decisions))
     if p.ideas:
-        lines.append("His latest ideas: " + " | ".join(p.ideas))
+        lines.append(f"{his.capitalize()} latest ideas: " + " | ".join(p.ideas))
     if p.habits:
         lines.append(
             "Daily habits in the last 4 weeks: "
             + ", ".join(f"{h} {d} of 28 days" for h, d in p.habits)
             + "."
         )
-    if p.feelings:
-        lines.append(p.feelings)
+    feelings = p.feelings_to_him if to_him else p.feelings
+    if feelings:
+        lines.append(feelings)
     text = "\n".join(lines)
     if len(text) > PROFILE_CHARS:
         text = text[: PROFILE_CHARS - 1].rsplit("\n", 1)[0] + "\n…"

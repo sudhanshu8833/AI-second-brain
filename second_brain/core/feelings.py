@@ -116,11 +116,13 @@ def _times(n: int) -> str:
     return "once" if n == 1 else "twice" if n == 2 else f"{n} times"
 
 
-def summary_line(s: FeelingSummary, label: str) -> str:
+def summary_line(s: FeelingSummary, label: str, *, to_him: bool = False) -> str:
     """'Last 7 days: evening words good 3, rough 1; said he was stuck twice; lighter than the
-    7 days before.' Facts only; `label` names the window."""
+    stretch before.' Facts only; `label` names the window. `to_him`: worded for the captain
+    himself ("you") rather than for the voice ("he")."""
+    he, was, felt = ("you", "you were", "you felt") if to_him else ("he", "he was", "he felt")
     if s.empty:
-        return f"{label}: nothing recorded about how he felt."
+        return f"{label}: nothing recorded about how {felt}."
     parts: list[str] = []
     if s.words:
         order = [w for w in EVENING_SCORES if w in s.words]
@@ -129,7 +131,7 @@ def summary_line(s: FeelingSummary, label: str) -> str:
         said = ", ".join(
             f"{_STRUGGLE_WORDS.get(k, k)} {_times(n)}" for k, n in s.struggles.most_common()
         )
-        parts.append(f"said he was {said}")
+        parts.append(f"said {was} {said}")
     if s.trend == "lighter":
         parts.append("lighter than the stretch before")
     elif s.trend == "heavier":
@@ -139,7 +141,8 @@ def summary_line(s: FeelingSummary, label: str) -> str:
     line = f"{label}: " + "; ".join(parts) if parts else label + ":"
     if s.notes:
         quoted = "; ".join(f'"{_clip(n)}"' for n in s.notes)
-        line += f"{';' if parts else ''} feelings he asked you to keep: {quoted}"
+        keep = "you asked me to keep" if to_him else f"{he} asked you to keep"
+        line += f"{';' if parts else ''} feelings {keep}: {quoted}"
     return line + "."
 
 

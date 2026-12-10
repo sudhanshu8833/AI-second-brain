@@ -13,11 +13,12 @@ from second_brain.bot.budget import Budget
 from second_brain.bot.claude import ClaudeVoice
 from second_brain.bot.context import build_snapshot
 from second_brain.bot.dispatch import Dispatcher
-from second_brain.bot.knowing import feeling_summary, refresh_profile, week_facts
+from second_brain.bot.knowing import feeling_summary, profile_text, refresh_profile, week_facts
 from second_brain.bot.push import Pusher
 from second_brain.core.dials import DEFAULT, Dial, DialError, apply_overrides, change, normalize
 from second_brain.core.feelings import EVENING_SCORES, Feeling, summarize, summary_line
 from second_brain.core.parse import ParsedMessage, ParseResult, SettingSpec, WireSetting
+from second_brain.core.profile import Profile, render_profile
 from second_brain.core.push import PushPolicy, Window
 from second_brain.core.review import review_week
 from second_brain.core.voice import render_snapshot
@@ -315,7 +316,8 @@ def test_the_profile_is_built_by_code_from_his_notes_and_days(
     bot: Dispatcher, store: Store
 ) -> None:
     _seed_life(store, bot)
-    text = refresh_profile(store, at(9))
+    profile = refresh_profile(store, at(9))
+    text = render_profile(profile)
     assert "Raj (2 notes, last 2026-12-08): Raj wants the token money by Friday" in text
     assert "Kolar road (last 2026-12-08): The plot is near the petrol pump" in text
     assert "His latest decisions: Parking the bar until March" in text
@@ -323,6 +325,8 @@ def test_the_profile_is_built_by_code_from_his_notes_and_days(
     assert "licence" in text.split("Words that keep coming up in his notes: ")[1]
     assert "Where his time went lately, busiest first: Shankhanadha platform" in text
     assert "How he felt, last 4 weeks:" in text
+    assert profile_text(store) == text  # what the voice reads
+    assert Profile.from_json(profile.to_json()) == profile
     assert store.conn.execute("SELECT COUNT(*) FROM spend_ledger").fetchone()[0] == 0
 
 
@@ -331,7 +335,7 @@ def test_the_profile_is_rebuilt_once_a_week(bot: Dispatcher, store: Store) -> No
     store.notes.add_note("person", "Priya is the CA", now=at(10), person="Priya")
     assert refresh_profile(store, at(11)) == first  # same ISO week: kept
     later = refresh_profile(store, at(9, day=MON))  # a new week: rebuilt
-    assert "Priya" in later
+    assert [m.name for m in later.people] == ["Priya"]
     assert [r[0] for r in store.conn.execute("SELECT week FROM profiles ORDER BY week")] == [
         "2026-W50",
         "2026-W51",
@@ -344,11 +348,18 @@ async def test_he_reads_and_corrects_his_profile(bot: Dispatcher, store: Store) 
     assert "What I know about you" in shown.text and "Raj" in shown.text
     [added] = await bot.command("profile", "I've stopped the bar for good")
     assert added.text.startswith('Added, in your words: "I\'ve stopped the bar for good".')
-    assert "He told you directly (these outrank anything below):" in added.text
-    assert "Your own lines: 1. I've stopped the bar for good" in added.text
+    assert (
+        "Your own lines (these outrank anything below):\n  1. I've stopped the bar for good"
+        in added.text
+    )
+    assert "People you talk about:\n  - Raj (2 notes" in added.text  # to him, not about him
+    assert " he " not in added.text and "his " not in added.text.lower()
+    voiced = profile_text(store)
+    assert voiced is not None
+    assert "He told you directly (these outrank anything below):" in voiced
     [dropped] = await bot.command("profile", "drop 1")
     assert dropped.text.startswith('Dropped: "I\'ve stopped the bar for good".')
-    assert "He told you directly" not in dropped.text
+    assert "Your own lines" not in dropped.text
     [missing] = await bot.command("profile", "drop 4")
     assert missing.text == "There's no line 4 of yours in the profile."
 

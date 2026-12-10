@@ -13,7 +13,7 @@ from datetime import date, datetime, time, timedelta
 
 from second_brain.core.feelings import FeelingSummary, summarize, summary_line
 from second_brain.core.notes import note_tags
-from second_brain.core.profile import WINDOW_DAYS, build_profile, render_profile
+from second_brain.core.profile import WINDOW_DAYS, Profile, build_profile, render_profile
 from second_brain.core.push import demoted_kinds
 from second_brain.core.restdays import month_key
 from second_brain.core.review import NOTES_SHOWN, WeekFacts
@@ -49,16 +49,17 @@ def _local_start(day: date, store: Store) -> datetime:
     return datetime.combine(day, time(0), store.tz)
 
 
-def refresh_profile(store: Store, now: datetime, *, force: bool = False) -> str:
+def refresh_profile(store: Store, now: datetime, *, force: bool = False) -> Profile:
     """The profile for this week: rebuilt in code when there is none yet for this ISO week (or
-    when `force`, after he corrected it). Returns its text."""
+    when `force`, after he corrected it)."""
     today = local_date(now, store.tz)
     week = iso_week(today)
     latest = store.latest_profile()
     if latest is not None and latest[0] == week and not force:
-        return latest[1]
+        return Profile.from_json(latest[2])
     since = today - timedelta(days=WINDOW_DAYS - 1)
     habit_days = store.habit_days(since)
+    feelings = feeling_summary(store, today, WINDOW_DAYS)
     profile = build_profile(
         today=today,
         tz=store.tz,
@@ -67,15 +68,14 @@ def refresh_profile(store: Store, now: datetime, *, force: bool = False) -> str:
         projects=store.projects(active_only=True),
         areas=store.areas(),
         habits=[(h.title, len(habit_days.get(h.id, set()))) for h in store.habits()],
-        feelings=summary_line(
-            feeling_summary(store, today, WINDOW_DAYS), "How he felt, last 4 weeks"
-        ),
+        feelings=summary_line(feelings, "How he felt, last 4 weeks"),
+        feelings_to_him=summary_line(feelings, "How you felt, last 4 weeks", to_him=True),
         pins=[text for _, text in store.profile_pins()],
     )
     text = render_profile(profile)
     store.save_profile(week, profile.to_json(), text, now)
     log.info("profile rebuilt for %s (%d notes)", week, profile.notes_total)
-    return text
+    return profile
 
 
 def profile_text(store: Store) -> str | None:

@@ -71,6 +71,7 @@ from second_brain.core.parse import (
     build_system_prompt,
     build_user_turn,
 )
+from second_brain.core.profile import render_profile
 from second_brain.core.push import SNOOZE_DAYS, NudgeResponse, PushPolicy
 from second_brain.core.rank import AskFilter, compose_slice
 from second_brain.core.render import (
@@ -711,15 +712,8 @@ class Dispatcher:
             self.store.add_profile_pin(text[:240], now)
             note = f'Added, in your words: "{text[:240]}".\n\n'
         profile = refresh_profile(self.store, now, force=bool(note))
-        pins = self.store.profile_pins()
         lines = [note + "What I know about you (rebuilt every week from your notes and days):"]
-        lines.append(profile)
-        if pins:
-            lines.append("")
-            lines.append(
-                "Your own lines: "
-                + "; ".join(f"{n}. {t}" for n, (_, t) in enumerate(pins, start=1))
-            )
+        lines.append(render_profile(profile, to_him=True))
         lines.append(
             "\nCorrect it: /profile followed by a line in your words adds it (it outranks what "
             "I worked out); /profile drop 2 removes your line 2."
