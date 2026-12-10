@@ -61,11 +61,12 @@ class Note:
     source_message_id: int | None = None
 
 
-def search_terms(text: str) -> list[str]:
+def search_terms(text: str, limit: int | None = MAX_TERMS) -> list[str]:
     """The meaningful words of a question, lowercased, in order, without repeats.
 
     "What do I know about Raj?" -> ["raj"]; "where was that plot in Bhopal?" -> ["plot",
     "bhopal"]. Single letters and pure stop words are dropped; numbers are kept ("15 lakh").
+    At most `limit` terms (None: all of them).
     """
     out: list[str] = []
     for raw in _WORD.findall(text.lower()):
@@ -74,7 +75,7 @@ def search_terms(text: str) -> list[str]:
             continue
         if word not in out:
             out.append(word)
-    return out[:MAX_TERMS]
+    return out if limit is None else out[:limit]
 
 
 def fts_query(terms: list[str]) -> str:

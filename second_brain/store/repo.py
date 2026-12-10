@@ -12,6 +12,7 @@ from datetime import date, datetime, timedelta
 from typing import Any, cast
 from zoneinfo import ZoneInfo
 
+from second_brain.core.feelings import Feeling, FeelingSource, score_of
 from second_brain.core.model import (
     MOOD_TTL_HOURS,
     UNDO_WINDOW_MINUTES,
@@ -851,6 +852,176 @@ class Store:
             "SELECT word FROM evening_words WHERE day = ?", (day.isoformat(),)
         ).fetchone()
         return str(row[0]) if row else None
+
+    # -- settings: the dials he turns from the chat --------------------------------------
+
+    def settings(self, prefix: str = "") -> dict[str, str]:
+        """Stored settings whose key starts with `prefix`."""
+        rows = self.conn.execute(
+            "SELECT key, value FROM settings WHERE substr(key, 1, ?) = ?", (len(prefix), prefix)
+        )
+        return {str(r[0]): str(r[1]) for r in rows}
+
+    def set_setting(self, key: str, value: str | None, now: datetime) -> None:
+        """Store one setting; None removes it (the default applies again)."""
+        if value is None:
+            self.conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+            return
+        self.conn.execute(
+            "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, ?)"
+            " ON CONFLICT(key) DO UPDATE SET value = excluded.value,"
+            " updated_at = excluded.updated_at",
+            (key, value, to_db(now)),
+        )
+
+    # -- feelings over time -------------------------------------------------------------
+
+    def log_struggle(self, label: str, said: str | None, now: datetime, op: int | None) -> None:
+        """He said he was low, stuck or overwhelmed: one point of his feelings series."""
+        self.conn.execute(
+            "INSERT INTO feelings (day, at, source, label, score, said, source_message_id)"
+            " VALUES (?, ?, 'struggle', ?, ?, ?, ?)",
+            (
+                local_date(now, self.tz).isoformat(),
+                to_db(now),
+                label,
+                score_of("struggle", label),
+                said,
+                op or None,
+            ),
+        )
+
+    def feelings_since(self, since: date) -> list[Feeling]:
+        """His feelings series from local day `since` on, oldest first: the evening words, the
+        struggles and his active feeling notes."""
+        out: list[Feeling] = []
+        for r in self.conn.execute(
+            "SELECT day, at, word FROM evening_words WHERE day >= ?", (since.isoformat(),)
+        ):
+            out.append(
+                Feeling(
+                    day=date.fromisoformat(r["day"]),
+                    at=from_db(r["at"]),
+                    source="evening",
+                    label=r["word"],
+                    score=score_of("evening", r["word"]),
+                )
+            )
+        for r in self.conn.execute(
+            "SELECT day, at, source, label, score, said FROM feelings WHERE day >= ?",
+            (since.isoformat(),),
+        ):
+            out.append(
+                Feeling(
+                    day=date.fromisoformat(r["day"]),
+                    at=from_db(r["at"]),
+                    source=cast(FeelingSource, r["source"]),
+                    label=r["label"],
+                    score=r["score"],
+                    said=r["said"],
+                )
+            )
+        start = datetime(since.year, since.month, since.day, tzinfo=self.tz)
+        for r in self.conn.execute(
+            "SELECT created_at, text FROM memory_notes WHERE kind = 'feeling'"
+            " AND status = 'active' AND created_at >= ?",
+            (to_db(start),),
+        ):
+            at = from_db(r["created_at"])
+            out.append(
+                Feeling(
+                    day=local_date(at, self.tz),
+                    at=at,
+                    source="note",
+                    label="note",
+                    score=None,
+                    said=r["text"],
+                )
+            )
+        out.sort(key=lambda f: f.at)
+        return out
+
+    # -- the profile --------------------------------------------------------------------
+
+    def project_activity(self, since: datetime) -> dict[str, int]:
+        """Project slug -> item events plus notes on it since `since` (surfacing excluded:
+        being shown a thing is not doing it)."""
+        out: dict[str, int] = {}
+        for r in self.conn.execute(
+            "SELECT p.slug, COUNT(*) FROM item_events e JOIN items i ON i.id = e.item_id"
+            " JOIN projects p ON p.id = i.project_id"
+            " WHERE e.at >= ? AND e.kind NOT IN ('surfaced', 'assigned') GROUP BY p.slug",
+            (to_db(since),),
+        ):
+            out[str(r[0])] = int(r[1])
+        for r in self.conn.execute(
+            "SELECT p.slug, COUNT(*) FROM memory_notes n JOIN projects p ON p.id = n.project_id"
+            " WHERE n.status = 'active' AND n.created_at >= ? GROUP BY p.slug",
+            (to_db(since),),
+        ):
+            out[str(r[0])] = out.get(str(r[0]), 0) + int(r[1])
+        return out
+
+    def save_profile(self, week: str, body: str, text: str, now: datetime) -> None:
+        self.conn.execute(
+            "INSERT INTO profiles (week, built_at, body, text) VALUES (?, ?, ?, ?)"
+            " ON CONFLICT(week) DO UPDATE SET built_at = excluded.built_at,"
+            " body = excluded.body, text = excluded.text",
+            (week, to_db(now), body, text),
+        )
+
+    def latest_profile(self) -> tuple[str, str, str] | None:
+        """(ISO week, text, JSON body) of the newest profile."""
+        row = self.conn.execute(
+            "SELECT week, text, body FROM profiles ORDER BY week DESC LIMIT 1"
+        ).fetchone()
+        return (str(row[0]), str(row[1]), str(row[2])) if row else None
+
+    def profile_pins(self) -> list[tuple[int, str]]:
+        """His own profile lines, oldest first: (id, text)."""
+        rows = self.conn.execute(
+            "SELECT id, text FROM profile_pins WHERE status = 'active' ORDER BY id"
+        )
+        return [(int(r[0]), str(r[1])) for r in rows]
+
+    def add_profile_pin(self, text: str, now: datetime) -> None:
+        self.conn.execute(
+            "INSERT INTO profile_pins (text, created_at) VALUES (?, ?)", (text, to_db(now))
+        )
+
+    def drop_profile_pin(self, pin_id: int, now: datetime) -> bool:
+        cur = self.conn.execute(
+            "UPDATE profile_pins SET status = 'dropped', dropped_at = ?"
+            " WHERE id = ? AND status = 'active'",
+            (to_db(now), pin_id),
+        )
+        return cur.rowcount > 0
+
+    # -- the Sunday review --------------------------------------------------------------
+
+    def review_for(self, week: date) -> str | None:
+        """The text of the review sent for the week starting on Monday `week`, if any."""
+        row = self.conn.execute(
+            "SELECT text FROM weekly_reviews WHERE week = ?", (week.isoformat(),)
+        ).fetchone()
+        return str(row[0]) if row else None
+
+    def save_review(
+        self, week: date, facts: str, text: str, model: str | None, now: datetime
+    ) -> None:
+        self.conn.execute(
+            "INSERT INTO weekly_reviews (week, sent_at, facts, text, model) VALUES (?, ?, ?, ?, ?)",
+            (week.isoformat(), to_db(now), facts, text, model),
+        )
+
+    def items_due_between(self, first: date, last: date) -> list[Item]:
+        """Open items whose soft deadline falls on a day in [first, last], soonest first."""
+        rows = self.conn.execute(
+            _ITEM_SELECT + " WHERE i.status IN ('table', 'doing') AND p.status = 'active'"
+            " AND i.soft_deadline BETWEEN ? AND ? ORDER BY i.soft_deadline, i.id",
+            (first.isoformat(), last.isoformat()),
+        )
+        return [_row_to_item(r) for r in rows]
 
 
 def _row_to_nudge(row: sqlite3.Row) -> NudgeRecord:

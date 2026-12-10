@@ -24,7 +24,19 @@ from second_brain.bot.brain import Brain
 from second_brain.bot.budget import BudgetExhaustedError
 from second_brain.bot.claude import PARSE_FAILURES
 from second_brain.bot.context import items_line, recent_lines
+from second_brain.bot.knowing import refresh_profile, week_facts
 from second_brain.core.coaches import Coach, coach_for
+from second_brain.core.dials import (
+    DIALS,
+    DialChange,
+    DialError,
+    apply_overrides,
+    change,
+    confirm_text,
+    describe,
+    setting_key,
+)
+from second_brain.core.dials import SETTING_PREFIX as DIAL_PREFIX
 from second_brain.core.fallback import fallback_parse
 from second_brain.core.intake import IdeaCapture, parse_idea
 from second_brain.core.markers import Markers, extract_markers
@@ -59,7 +71,8 @@ from second_brain.core.parse import (
     build_system_prompt,
     build_user_turn,
 )
-from second_brain.core.push import SNOOZE_DAYS, NudgeResponse
+from second_brain.core.profile import render_profile
+from second_brain.core.push import SNOOZE_DAYS, NudgeResponse, PushPolicy
 from second_brain.core.rank import AskFilter, compose_slice
 from second_brain.core.render import (
     CHITCHAT_TEXT,
@@ -86,6 +99,7 @@ from second_brain.core.render import (
     surfaced_ids,
     voiced_reply,
 )
+from second_brain.core.review import review_text
 from second_brain.core.timeutil import iso_week, local_date, long_day, next_monday, to_db
 from second_brain.store.repo import Store, idea_marker
 
@@ -273,12 +287,17 @@ class Dispatcher:
         clock: Callable[[], datetime] | None = None,
         rng: random.Random | None = None,
         brain: Brain | None = None,
+        push_policy: PushPolicy | None = None,
+        push_enabled: bool = True,
     ) -> None:
         self.store = store
         self.parser = parser
         self.clock = clock or (lambda: datetime.now(store.tz))
         self.rng = rng or random.SystemRandom()
         self.brain = brain
+        # The push engine's defaults (from the env), which his dials override.
+        self.push_policy = push_policy or PushPolicy()
+        self.push_enabled = push_enabled
         self.state = ChatState()
 
     # -- entry points -------------------------------------------------------------------
@@ -357,7 +376,7 @@ class Dispatcher:
     async def command(
         self, name: str, args_text: str, telegram_message_id: int | None = None
     ) -> list[Reply]:
-        """Slash commands: /help (and /start), /mood, /projects, /today."""
+        """Slash commands: /help (and /start), /mood, /projects, /today, /settings, /profile."""
         now = self.clock()
         op = self.store.record_message(
             "in", f"/{name} {args_text}".strip(), now, telegram_message_id
@@ -369,6 +388,10 @@ class Dispatcher:
             return await self.today(now, op, self.brain)
         if name == "projects":
             return self.projects_command(args_text)
+        if name == "settings":
+            return [self._dials_reply()]
+        if name == "profile":
+            return self.profile_command(args_text, now)
         return self.help()
 
     def help(self) -> list[Reply]:
@@ -440,6 +463,9 @@ class Dispatcher:
         """Act on one parsed message. `voiced=False` keeps Claude out entirely (budget spent)."""
         brain = self.brain if voiced else None
         intent = parsed.intent
+        if parsed.struggle is not None:
+            # One point of his feelings series: he said he was low, stuck or overwhelmed.
+            self.store.log_struggle(parsed.struggle, text[:280], now, op)
         if brain is not None and parsed.struggle is not None and intent in EASE_INTENTS:
             return await self._ease(parsed, text, now, op, brain)
         if intent == "dump":
@@ -486,6 +512,10 @@ class Dispatcher:
             return self._edit(parsed.item_refs, parsed.edits, now, op)
         if intent == "help":
             return self.help()
+        if intent == "settings":
+            return self._settings(parsed, now, op)
+        if intent == "weekly":
+            return [self._weekly(now)]
         if intent in NOT_YET_TEXT:
             return [Reply(NOT_YET_TEXT[intent])]
         return await self._talk(text, now, op, brain)
@@ -603,6 +633,98 @@ class Dispatcher:
             note = f"\n{PLAIN_BUDGET_NOTE}" if said.budget else ""
             return [Reply(plain + note)]
         return [voiced_reply(said.text, plain if notes or items else None)]
+
+    # -- the dials, the profile and the week ----------------------------------------------
+
+    def push_overrides(self) -> dict[str, str]:
+        return self.store.settings(DIAL_PREFIX)
+
+    def current_push_policy(self) -> PushPolicy:
+        """The policy the push engine runs now: the env defaults with his dials applied."""
+        return apply_overrides(self.push_policy, self.push_overrides())
+
+    def _dials_reply(self) -> Reply:
+        overrides = self.push_overrides()
+        policy = apply_overrides(self.push_policy, overrides)
+        return Reply(describe(policy, overrides, enabled=self.push_enabled))
+
+    def _settings(self, parsed: ParsedMessage, now: datetime, op: int) -> list[Reply]:
+        """Turn the dials he named, each validated by code; say each change back plainly."""
+        if not parsed.settings:
+            return [self._dials_reply()]
+        changes: list[DialChange] = []
+        lines: list[str] = []
+        overrides = self.push_overrides()
+        with self.store.tx():
+            for spec in parsed.settings:
+                try:
+                    c = change(self.push_policy, overrides, spec.dial, spec.value)
+                except DialError as exc:
+                    lines.append(str(exc))
+                    continue
+                key = setting_key(c.dial)
+                self.store.set_setting(key, c.stored, now)
+                if c.stored is None:
+                    overrides.pop(key, None)
+                else:
+                    overrides[key] = c.stored
+                changes.append(c)
+                lines.append(confirm_text(c))
+        if changes and not self.push_enabled:
+            lines.append(
+                "(Writing first is switched off on the machine, so this takes effect once it "
+                "is back on.)"
+            )
+        buttons: list[list[Button]] = []
+        real = [c for c in changes if c.old != c.new]
+        if len(real) == 1:
+            c = real[0]
+            buttons = [[Button("Put it back", f"dial:{c.dial}:{c.old}")]]
+        return [Reply("\n".join(lines), buttons)]
+
+    def _dial_tap(self, args: list[str], now: datetime) -> Reply:
+        """ "Put it back" under a dial change: set the old value again."""
+        typed = next((d for d in DIALS if d == args[0]), None)
+        if typed is None:
+            raise ValueError(args[0])
+        value = ":".join(args[1:])
+        overrides = self.push_overrides()
+        try:
+            c = change(self.push_policy, overrides, typed, value)
+        except DialError as exc:
+            return Reply(str(exc))
+        self.store.set_setting(setting_key(typed), c.stored, now)
+        return Reply(confirm_text(c))
+
+    def profile_command(self, args_text: str, now: datetime) -> list[Reply]:
+        """`/profile` shows it; `/profile <line>` adds his own line; `/profile drop N` removes
+        line N of his own."""
+        text = " ".join(args_text.split())
+        pins = self.store.profile_pins()
+        drop = re.fullmatch(r"(?:drop|remove|forget|delete)\s+#?(\d{1,3})", text, re.I)
+        note = ""
+        if drop:
+            n = int(drop.group(1))
+            if not 1 <= n <= len(pins) or not self.store.drop_profile_pin(pins[n - 1][0], now):
+                return [Reply(f"There's no line {n} of yours in the profile.")]
+            note = f'Dropped: "{pins[n - 1][1]}".\n\n'
+        elif text:
+            self.store.add_profile_pin(text[:240], now)
+            note = f'Added, in your words: "{text[:240]}".\n\n'
+        profile = refresh_profile(self.store, now, force=bool(note))
+        lines = [note + "What I know about you (rebuilt every week from your notes and days):"]
+        lines.append(render_profile(profile, to_him=True))
+        lines.append(
+            "\nCorrect it: /profile followed by a line in your words adds it (it outranks what "
+            "I worked out); /profile drop 2 removes your line 2."
+        )
+        return [Reply("\n".join(lines))]
+
+    def _weekly(self, now: datetime) -> Reply:
+        """ "How was my week?": this week so far, in code's plain words (no model call)."""
+        today = local_date(now, self.store.tz)
+        monday = today - timedelta(days=today.weekday())
+        return Reply(review_text(week_facts(self.store, monday, now)))
 
     # -- dump ---------------------------------------------------------------------------
 
@@ -1416,6 +1538,8 @@ class Dispatcher:
             return [self._nudge_tap(int(args[0]), args[1], now, op)]
         if verb == "ideatask":
             return [self._idea_to_task(int(args[0]), now, op)]
+        if verb == "dial":
+            return [self._dial_tap(args, now)]
 
         item = self.store.get_item(int(args[0]))
         if item is None:

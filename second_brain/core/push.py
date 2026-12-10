@@ -1,8 +1,9 @@
 """The push engine's rules: whether, when and what the bot sends unasked. Pure functions.
 
-Code decides every push; Claude only puts the one code chose into words. Three kinds exist:
-two fixed digests (the morning note and the evening close) and at most one nudge a day, the
-batching pattern of Fitz et al. 2019 (a few fixed times beat a steady trickle) and Duolingo's
+Code decides every push; Claude only puts the one code chose into words. Four kinds exist:
+two fixed daily digests (the morning note and the evening close), the Sunday review once a
+week, and at most one nudge a day, the batching pattern of Fitz et al. 2019 (a few fixed times
+beat a steady trickle) and Duolingo's
 one conditional reminder a day with demotion when ignored.
 
 Hard limits, enforced here and nowhere else:
@@ -11,7 +12,13 @@ Hard limits, enforced here and nowhere else:
   the times the captain set, inside quiet hours or not (his decision, December 2026: a 07:00
   morning note with quiet hours 22:00-08:00); only the nudge, which is discretionary, obeys
   them;
-- on a rest day only the morning note (the rest note) goes out.
+- on a rest day only the morning note (the rest note) goes out. A Sunday review that falls on
+  a rest day (or that the machine slept through) is caught up on Monday morning, outside quiet
+  hours, until noon;
+- no nudge on review Sunday: the review covers the week.
+
+The times, quiet hours, the cap and the nudge and review switches are the captain's dials: env
+defaults (second_brain.config), overridden from the chat (second_brain.core.dials).
 """
 
 from __future__ import annotations
@@ -25,14 +32,16 @@ from second_brain.core.forgotten import days_since, is_forgotten
 from second_brain.core.model import Item, item_importance
 from second_brain.core.timeutil import long_day
 
-PushKind = Literal["morning", "evening", "nudge"]
+PushKind = Literal["morning", "evening", "nudge", "review"]
 NudgeKind = Literal["follow_up", "deadline_tomorrow", "forgotten"]
 NudgeResponse = Literal["start", "done", "snooze", "drop", "acted", "ignored"]
 
-PUSH_KINDS: tuple[PushKind, ...] = ("morning", "evening", "nudge")
+PUSH_KINDS: tuple[PushKind, ...] = ("morning", "evening", "nudge", "review")
 NUDGE_KINDS: tuple[NudgeKind, ...] = ("follow_up", "deadline_tomorrow", "forgotten")
 # A morning note missed (the machine was asleep or off) is caught up once, until local noon.
 CATCH_UP_UNTIL = time(12, 0)
+# The weekly review goes out on Sundays (date.weekday(): Monday is 0).
+REVIEW_WEEKDAY = 6
 # A missed evening close is still worth sending this long after its time, never past midnight.
 EVENING_CATCH_UP = timedelta(hours=2)
 # No nudge while he is in the chat: he was active this recently, so he is already here.
@@ -79,6 +88,21 @@ class PushPolicy:
     nudge_at: time = time(13, 0)
     quiet: Window = Window(time(22, 0), time(8, 0))
     daily_cap: int = 3
+    review_at: time = time(18, 0)
+    # The captain's switches: the daily nudge and the Sunday review.
+    nudges: bool = True
+    review: bool = True
+
+
+def policy_problem(policy: PushPolicy) -> str | None:
+    """Why a policy cannot run, in plain words; None when it can."""
+    if policy.morning_at >= CATCH_UP_UNTIL:
+        return "the morning note must come before 12:00 (a missed one is caught up until noon)"
+    if policy.nudge_at >= policy.evening_at:
+        return "the nudge window must open before the evening close (it closes then)"
+    if policy.daily_cap < 0:
+        return "the daily cap cannot be negative"
+    return None
 
 
 @dataclass(frozen=True)
@@ -91,6 +115,8 @@ class DayFacts:
     sent_count: int  # unasked messages sent today
     plan_seen: bool  # he already asked for and saw today's plan
     last_inbound: datetime | None  # his last message or tap
+    # The week the review covers has had no review yet (see core.review.review_week).
+    review_pending: bool = False
 
 
 @dataclass(frozen=True)
@@ -125,11 +151,30 @@ def decide(kind: PushKind, facts: DayFacts, policy: PushPolicy) -> Decision:
         return Decision(True, "the rest note" if facts.rest_day else "the morning note")
     if facts.rest_day:
         return Decision(False, "rest day: only the morning note goes out")
+    weekday = facts.now.weekday()
+    if kind == "review":
+        if not policy.review:
+            return Decision(False, "the Sunday review is switched off")
+        if not facts.review_pending:
+            return Decision(False, "this week's review already went out")
+        if weekday == REVIEW_WEEKDAY:
+            if t < policy.review_at:
+                return Decision(False, "not review time yet")
+            return Decision(True, "the Sunday review")
+        if weekday == (REVIEW_WEEKDAY + 1) % 7 and t < CATCH_UP_UNTIL:
+            if policy.quiet.contains(t):
+                return Decision(False, f"quiet hours ({policy.quiet}) hold the review catch-up")
+            return Decision(True, "the Sunday review, caught up")
+        return Decision(False, "not the review day")
     if kind == "evening":
         if not _after(t, policy.evening_at, EVENING_CATCH_UP):
             return Decision(False, "outside the evening close window")
         return Decision(True, "the evening close")
-    # The nudge: discretionary, so quiet hours hold it back.
+    # The nudge: discretionary, so his switch, review Sunday and quiet hours hold it back.
+    if not policy.nudges:
+        return Decision(False, "nudges are switched off")
+    if policy.review and weekday == REVIEW_WEEKDAY:
+        return Decision(False, "review Sunday: the review covers the week")
     if policy.quiet.contains(t):
         return Decision(False, f"quiet hours ({policy.quiet})")
     if t < policy.nudge_at:

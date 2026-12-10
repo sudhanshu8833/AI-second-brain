@@ -2,8 +2,10 @@
 
 Selective on purpose, so every call stays small and cheap: today's plan with its reasons,
 today's and yesterday's progress, the open list as counts plus the few items next in line,
-overdue items, habit streaks, the month's spend, the last few messages, and the handful of his
-notes that match the message being answered. Never the whole history. Every fact in it comes
+overdue items, habit streaks, the month's spend, how he has felt lately, the last few messages,
+and the handful of his notes that match the message being answered. Who he is (the weekly
+profile) is not here: it changes once a week, so it sits in the cached system prompt. Never the
+whole history. Every fact in it comes
 from the store; the voice adds none.
 """
 
@@ -13,6 +15,7 @@ from collections.abc import Collection, Sequence
 from datetime import datetime, time, timedelta
 from typing import Any
 
+from second_brain.bot.knowing import feeling_lines
 from second_brain.core.model import Item
 from second_brain.core.notes import Note
 from second_brain.core.parse import RecentLine
@@ -161,6 +164,7 @@ def build_snapshot(
         recent=recent_lines(store, now - timedelta(hours=RECENT_HOURS), RECENT_LIMIT, before_id),
         area_titles=titles,
         notes=list(notes),
+        feelings=feeling_lines(store, today),
     )
 
 

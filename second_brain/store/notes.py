@@ -200,6 +200,31 @@ class Notes:
         ).fetchall()
         return [_row_to_note(r) for r in rows]
 
+    def active(self, limit: int = 2000) -> list[Note]:
+        """His active notes, newest first, at most `limit` (the profile reads these)."""
+        rows = self.conn.execute(
+            _SELECT + " WHERE n.status = 'active' ORDER BY n.id DESC LIMIT ?", (limit,)
+        ).fetchall()
+        return [_row_to_note(r) for r in rows]
+
+    def created_between(self, start: datetime, end: datetime) -> list[Note]:
+        """Active notes written in [start, end), oldest first."""
+        rows = self.conn.execute(
+            _SELECT + " WHERE n.status = 'active' AND n.created_at >= ? AND n.created_at < ?"
+            " ORDER BY n.created_at, n.id",
+            (to_db(start), to_db(end)),
+        ).fetchall()
+        return [_row_to_note(r) for r in rows]
+
+    def resurfacing(self, first: date, last: date) -> list[Note]:
+        """Active notes he asked to see again on a local day in [first, last], soonest first."""
+        rows = self.conn.execute(
+            _SELECT + " WHERE n.status = 'active' AND n.resurface_on BETWEEN ? AND ?"
+            " ORDER BY n.resurface_on, n.id",
+            (first.isoformat(), last.isoformat()),
+        ).fetchall()
+        return [_row_to_note(r) for r in rows]
+
     def count(self) -> int:
         return int(
             self.conn.execute(

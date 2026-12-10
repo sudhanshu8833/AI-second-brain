@@ -1,7 +1,8 @@
 """Scheduled jobs run in-process on python-telegram-bot's JobQueue (APScheduler).
 
 Just after local midnight every day the month's rest days are rolled if the month has none
-yet, so on the 1st the roll covers the whole month.
+yet, so on the 1st the roll covers the whole month, and his profile is rebuilt (in code, no
+model call) when this week has none yet.
 
 The push engine ticks every minute (and once right after start). Each tick asks the policy
 what may go out now, so a morning missed while the machine slept goes out on the first tick
@@ -17,6 +18,7 @@ from telegram.ext import Application, ContextTypes
 
 from second_brain.bot.dispatch import Dispatcher
 from second_brain.bot.handlers import send_replies
+from second_brain.bot.knowing import refresh_profile
 from second_brain.bot.push import Pusher
 from second_brain.core.render import Reply
 from second_brain.core.timeutil import local_date
@@ -45,6 +47,10 @@ def register_jobs(
 
     async def roll(context: ContextTypes.DEFAULT_TYPE) -> None:
         roll_rest_days(dispatcher)
+        try:
+            refresh_profile(dispatcher.store, dispatcher.clock())
+        except Exception:
+            log.exception("profile refresh failed")
 
     assert app.job_queue is not None, "install python-telegram-bot[job-queue]"
     app.job_queue.run_daily(roll, ROLL_AT.replace(tzinfo=dispatcher.store.tz), name="rest-days")
@@ -67,10 +73,14 @@ def register_jobs(
     app.job_queue.run_repeating(push, interval=PUSH_EVERY_S, first=PUSH_FIRST_S, name="push")
     policy = pusher.policy
     log.info(
-        "push engine on: morning %s, nudge from %s, evening %s, quiet %s, cap %d a day",
+        "push engine on: morning %s, nudge %s from %s, evening %s, review %s at %s on Sundays, "
+        "quiet %s, cap %d a day (his dials from the chat applied; re-read every tick)",
         f"{policy.morning_at:%H:%M}",
+        "on" if policy.nudges else "off",
         f"{policy.nudge_at:%H:%M}",
         f"{policy.evening_at:%H:%M}",
+        "on" if policy.review else "off",
+        f"{policy.review_at:%H:%M}",
         policy.quiet,
         policy.daily_cap,
     )

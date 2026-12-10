@@ -17,6 +17,7 @@ from datetime import datetime
 from second_brain.bot.budget import BudgetExhaustedError
 from second_brain.bot.claude import VOICE_FAILURES
 from second_brain.bot.context import build_snapshot
+from second_brain.bot.knowing import profile_text
 from second_brain.core.coaches import Coach
 from second_brain.core.model import Item
 from second_brain.core.notes import Note
@@ -33,6 +34,7 @@ from second_brain.core.voice import (
     morning_brief,
     nudge_brief,
     recall_brief,
+    review_brief,
     table_brief,
     talk_brief,
     voice_system,
@@ -52,6 +54,8 @@ SHAPE: dict[Purpose, tuple[int, Effort]] = {
     "coach": (4000, "medium"),
     "evening": (2000, "medium"),
     "nudge": (1500, "medium"),
+    # The Sunday review: the one weekly deep moment, a longer reflection.
+    "review": (6000, "medium"),
 }
 NAME_CHARS = 40
 _VOWELS = frozenset("aeiouy")
@@ -78,13 +82,24 @@ def looks_like_a_name(name: str) -> bool:
 class Said:
     text: str | None  # None: the voice could not speak, answer with the plain text
     budget: bool = False  # it could not speak because the month's budget is spent
+    model: str | None = None  # the model that spoke
 
 
 class Brain:
-    def __init__(self, store: Store, voice: Voice, *, cap_usd: float, name: str = "") -> None:
+    def __init__(
+        self,
+        store: Store,
+        voice: Voice,
+        *,
+        cap_usd: float,
+        name: str = "",
+        review_model: str | None = None,
+    ) -> None:
         self.store = store
         self.voice = voice
         self.cap_usd = cap_usd
+        # The Sunday review speaks with this model at the deep tier (None: the deep model).
+        self.review_model = review_model
         self.name = name.strip()[:NAME_CHARS]
         self._name_is_set = bool(self.name)
 
@@ -116,7 +131,12 @@ class Brain:
         )
 
     def _system(self) -> str:
-        return voice_system(self.name, self.store.projects(active_only=True), self.store.areas())
+        return voice_system(
+            self.name,
+            self.store.projects(active_only=True),
+            self.store.areas(),
+            profile_text(self.store),
+        )
 
     async def morning(
         self,
@@ -140,6 +160,11 @@ class Brain:
         """One nudge about the one item code picked, written first."""
         brief = nudge_brief(self.snapshot(now, (), 0), item, reason)
         return await self._say("nudge", "cheap", self._system(), brief)
+
+    async def review(self, now: datetime, facts: Sequence[str]) -> Said:
+        """The Sunday review, written first: the deep tier, on the review model."""
+        brief = review_brief(now.astimezone(self.store.tz), facts)
+        return await self._say("review", "deep", self._system(), brief, model=self.review_model)
 
     async def table(
         self, now: datetime, op: int, live_ids: Sequence[int], message: str, listing: str
@@ -189,11 +214,17 @@ class Brain:
         snapshot = self.snapshot(now, live_ids, op, message)
         brief = coach_brief(snapshot, message, struggle, first_turn, action)
         system = coach_system(
-            coach, self.name, self.store.projects(active_only=True), self.store.areas()
+            coach,
+            self.name,
+            self.store.projects(active_only=True),
+            self.store.areas(),
+            profile_text(self.store),
         )
         return await self._say("coach", coach.tier, system, brief)
 
-    async def _say(self, purpose: Purpose, tier: str, system: str, brief: str) -> Said:
+    async def _say(
+        self, purpose: Purpose, tier: str, system: str, brief: str, model: str | None = None
+    ) -> Said:
         max_tokens, effort = SHAPE[purpose]
         utterance = Utterance(
             purpose=purpose,
@@ -202,6 +233,7 @@ class Brain:
             brief=brief,
             max_tokens=max_tokens,
             effort=effort,
+            model=model,
         )
         try:
             speech = await self.voice.speak(utterance)
@@ -210,4 +242,4 @@ class Brain:
         except VOICE_FAILURES as exc:
             log.warning("voice (%s) failed, answering in plain text: %s", purpose, exc)
             return Said(None)
-        return Said(speech.text)
+        return Said(speech.text, model=speech.model)

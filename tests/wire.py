@@ -43,6 +43,7 @@ def wire(**overrides: Any) -> WireMessage:
         "tasks": [wire_task()],
         "notes": [],
         "query": "",
+        "settings": [],
         "minutes_available": 0,
         "mood_energy": "",
         "project_filter": "",
