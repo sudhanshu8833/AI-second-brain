@@ -1,4 +1,5 @@
-"""python-telegram-bot glue: the single-chat guard, then text, voice notes, commands and taps."""
+"""python-telegram-bot glue: the single-chat guard, then text, voice notes, commands and taps,
+and the intake kinds: shared contacts, location pins, photos and forwarded messages."""
 
 from __future__ import annotations
 
@@ -8,7 +9,20 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
 from datetime import timedelta
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update, Voice
+from telegram import (
+    Document,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    Message,
+    MessageOrigin,
+    MessageOriginChannel,
+    MessageOriginChat,
+    MessageOriginHiddenUser,
+    MessageOriginUser,
+    PhotoSize,
+    Update,
+    Voice,
+)
 from telegram.constants import ChatAction, ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import (
@@ -23,8 +37,18 @@ from telegram.ext import (
 )
 
 from second_brain.bot.dispatch import Dispatcher
+from second_brain.bot.intake import Intake
 from second_brain.bot.transcribe import TranscribeError, Transcriber, VoiceNotSetUp
 from second_brain.config import DEFAULT_VOICE_MAX_SECONDS
+from second_brain.core.intake import (
+    IMAGE_TYPES,
+    ContactIn,
+    ForwardIn,
+    LocationIn,
+    PhotoIn,
+    PhotoSizeIn,
+    best_photo_size,
+)
 from second_brain.core.render import Reply
 
 log = logging.getLogger(__name__)
@@ -45,6 +69,16 @@ VOICE_TOO_LONG_TEXT = (
     "That voice note is too long for me to transcribe (the limit is {limit}). "
     "Could you send it in shorter pieces, or type it?"
 )
+
+
+PHOTO_TOO_BIG_TEXT = (
+    "That image is too large for me to read (the limit is {limit} MB). "
+    "Could you send it as a regular photo, or a smaller one?"
+)
+PHOTO_TYPE_TEXT = (
+    "I can read JPEG, PNG, WebP and GIF images. Could you send that one as a regular photo?"
+)
+PHOTO_FAILED_TEXT = "I couldn't download that photo. Could you send it again?"
 
 
 class VoiceProblem(Exception):  # noqa: N818 - carries the friendly reply, not a failure class
@@ -96,6 +130,104 @@ async def voice_note(
             # Show what was heard (not recorded as a brain message) so a mishearing is visible.
             await context.bot.send_message(message.chat_id, f"Heard: {transcript}")
             replies = await dispatcher.handle_text(transcript, message.message_id)
+    await send_replies(context, message.chat_id, replies, dispatcher)
+
+
+def forward_sender(origin: MessageOrigin | None) -> str | None:
+    """Who a forwarded message came from, as Telegram tells it: a person, a hidden user's name,
+    a group or a channel (with the author's signature when there is one)."""
+    if isinstance(origin, MessageOriginUser):
+        return origin.sender_user.full_name
+    if isinstance(origin, MessageOriginHiddenUser):
+        return origin.sender_user_name
+    if isinstance(origin, MessageOriginChat):
+        signed = f" ({origin.author_signature})" if origin.author_signature else ""
+        return f"{origin.sender_chat.title or 'a group'}{signed}"
+    if isinstance(origin, MessageOriginChannel):
+        signed = f" ({origin.author_signature})" if origin.author_signature else ""
+        return f"{origin.chat.title or 'a channel'}{signed}"
+    return None
+
+
+def forward_of(message: Message, text: str) -> ForwardIn | None:
+    origin = message.forward_origin
+    if origin is None:
+        return None
+    return ForwardIn(text=text, sender=forward_sender(origin), sent_at=origin.date)
+
+
+def contact_of(message: Message) -> ContactIn:
+    c = message.contact
+    assert c is not None
+    return ContactIn(c.first_name, c.last_name, c.phone_number, c.user_id, c.vcard)
+
+
+def location_of(message: Message) -> LocationIn:
+    venue = message.venue
+    loc = venue.location if venue is not None else message.location
+    assert loc is not None
+    return LocationIn(
+        latitude=loc.latitude,
+        longitude=loc.longitude,
+        accuracy_m=loc.horizontal_accuracy,
+        title=venue.title if venue is not None else None,
+        address=venue.address if venue is not None else None,
+        live=bool(loc.live_period),
+    )
+
+
+async def photo_message(
+    context: Ctx, message: Message, dispatcher: Dispatcher, intake: Intake
+) -> None:
+    """A photo (or an image sent as a file): checked, downloaded, then read and filed."""
+    caption = message.caption
+    mid = message.message_id
+    async with typing(context, message.chat_id):
+        if message.photo:
+            sizes = {s.file_unique_id: s for s in message.photo}
+            pick = best_photo_size(
+                [
+                    PhotoSizeIn(s.file_id, s.file_unique_id, s.width, s.height, s.file_size)
+                    for s in message.photo
+                ]
+            )
+            assert pick is not None
+            source: PhotoSize | Document = sizes[pick.file_unique_id]
+            media_type, size = "image/jpeg", pick.file_size
+            unique, width, height = pick.file_unique_id, pick.width, pick.height
+        else:
+            doc = message.document
+            assert doc is not None
+            source, media_type, size = doc, (doc.mime_type or "").lower(), doc.file_size
+            unique, width, height = doc.file_unique_id, None, None
+        limit = intake.photo_max_bytes
+        if media_type not in IMAGE_TYPES:
+            replies = intake.refuse("photo", f"type {media_type}", PHOTO_TYPE_TEXT, mid)
+        elif size is not None and size > limit:
+            text = PHOTO_TOO_BIG_TEXT.format(limit=f"{limit / 1_000_000:g}")
+            replies = intake.refuse("photo", f"{size} bytes", text, mid)
+        else:
+            try:
+                tg_file = await source.get_file()
+                data = bytes(await tg_file.download_as_bytearray())
+            except (TelegramError, OSError) as exc:
+                log.warning("photo could not be downloaded: %s", exc)
+                replies = [Reply(PHOTO_FAILED_TEXT)]
+            else:
+                if len(data) > limit:
+                    text = PHOTO_TOO_BIG_TEXT.format(limit=f"{limit / 1_000_000:g}")
+                    replies = intake.refuse("photo", f"{len(data)} bytes", text, mid)
+                else:
+                    photo = PhotoIn(
+                        data=data,
+                        media_type=media_type,
+                        file_unique_id=unique,
+                        caption=caption,
+                        width=width,
+                        height=height,
+                        forward=forward_of(message, caption or ""),
+                    )
+                    replies = await intake.photo(photo, mid)
     await send_replies(context, message.chat_id, replies, dispatcher)
 
 
@@ -178,12 +310,55 @@ async def send_replies(
             dispatcher.store.record_message("out", part, dispatcher.clock(), sent.message_id)
 
 
+def intake_handlers(dispatcher: Dispatcher, intake: Intake) -> list[MessageHandler]:  # type: ignore[type-arg]
+    """Contacts, pins, photos and forwards. Registered before plain text, so a forwarded text is
+    captured as a forward and not read as his own words."""
+
+    async def send(update: Update, context: Ctx, replies: list[Reply]) -> None:
+        chat = update.effective_chat
+        assert chat is not None
+        await send_replies(context, chat.id, replies, dispatcher)
+
+    async def on_contact(update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if message is not None and message.contact is not None:
+            await send(update, context, intake.contact(contact_of(message), message.message_id))
+
+    async def on_location(update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if message is not None and message.location is not None:
+            await send(update, context, intake.location(location_of(message), message.message_id))
+
+    async def on_photo(update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if message is not None:
+            await photo_message(context, message, dispatcher, intake)
+
+    async def on_forward(update: Update, context: Ctx) -> None:
+        message = update.effective_message
+        if message is None or message.text is None:
+            return
+        forward = forward_of(message, message.text)
+        assert forward is not None
+        async with typing(context, message.chat_id):
+            replies = await intake.forward(forward, message.message_id)
+        await send(update, context, replies)
+
+    return [
+        MessageHandler(filters.FORWARDED & filters.TEXT, on_forward),
+        MessageHandler(filters.CONTACT, on_contact),
+        MessageHandler(filters.LOCATION, on_location),
+        MessageHandler(filters.PHOTO | filters.Document.IMAGE, on_photo),
+    ]
+
+
 def register(
     app: Application,  # type: ignore[type-arg]
     dispatcher: Dispatcher,
     allowed_chat_id: int,
     transcriber: Transcriber | None = None,
     voice_max_seconds: int = DEFAULT_VOICE_MAX_SECONDS,
+    intake: Intake | None = None,
 ) -> None:
     async def guard(update: Update, context: Ctx) -> None:
         """Exactly one chat may talk to the bot. Anything else is dropped with no reply."""
@@ -240,8 +415,13 @@ def register(
                 await context.bot.send_message(chat.id, SORRY_TEXT)
 
     app.add_handler(TypeHandler(Update, guard), group=-1)
-    app.add_handler(CommandHandler(list(COMMANDS), on_command))
-    app.add_handler(CallbackQueryHandler(on_tap))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
-    app.add_handler(MessageHandler(filters.VOICE, on_voice))
+    app.add_handlers(
+        [
+            CommandHandler(list(COMMANDS), on_command),
+            CallbackQueryHandler(on_tap),
+            *(intake_handlers(dispatcher, intake) if intake is not None else []),
+            MessageHandler(filters.TEXT & ~filters.COMMAND, on_text),
+            MessageHandler(filters.VOICE, on_voice),
+        ]
+    )
     app.add_error_handler(on_error)

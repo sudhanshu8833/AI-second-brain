@@ -146,6 +146,13 @@ class Notes:
         row = self.conn.execute(_SELECT + " WHERE n.id = ?", (note_id,)).fetchone()
         return _row_to_note(row) if row else None
 
+    def is_active(self, note_id: int) -> bool:
+        """The note exists and is not forgotten."""
+        row = self.conn.execute(
+            "SELECT 1 FROM memory_notes WHERE id = ? AND status = 'active'", (note_id,)
+        ).fetchone()
+        return row is not None
+
     def recall(
         self,
         query: str,

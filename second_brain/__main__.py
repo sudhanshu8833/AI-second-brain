@@ -13,9 +13,10 @@ from telegram.ext import Application
 
 from second_brain.bot.brain import Brain
 from second_brain.bot.budget import Budget
-from second_brain.bot.claude import ClaudeParser, ClaudeVoice
+from second_brain.bot.claude import ClaudeParser, ClaudeReader, ClaudeVoice
 from second_brain.bot.dispatch import Dispatcher
 from second_brain.bot.handlers import register
+from second_brain.bot.intake import Intake
 from second_brain.bot.push import Pusher
 from second_brain.bot.transcribe import WhisperCpp
 from second_brain.config import Config, ConfigError, load_config
@@ -43,6 +44,10 @@ def build_app(config: Config) -> Application:  # type: ignore[type-arg]
     voice = ClaudeVoice(client, {"cheap": config.model_cheap, "deep": config.model_deep}, budget)
     brain = Brain(store, voice, cap_usd=config.monthly_budget_usd, name=config.captain_name)
     dispatcher = Dispatcher(store, parser, brain=brain)
+    reader = ClaudeReader(client, config.model_cheap, config.model_vision, budget)
+    intake = Intake(
+        dispatcher, reader, config.photo_dir, photo_max_bytes=int(config.photo_max_mb * 1_000_000)
+    )
 
     app = Application.builder().token(config.telegram_bot_token).build()
     transcriber = WhisperCpp(config.whisper_bin, config.whisper_model)
@@ -52,6 +57,7 @@ def build_app(config: Config) -> Application:  # type: ignore[type-arg]
         config.allowed_chat_id,
         transcriber=transcriber,
         voice_max_seconds=config.voice_max_seconds,
+        intake=intake,
     )
     pusher = Pusher(dispatcher, config.push, enabled=config.push_enabled)
     register_jobs(app, dispatcher, pusher, config.allowed_chat_id)

@@ -26,6 +26,7 @@ from second_brain.bot.claude import PARSE_FAILURES
 from second_brain.bot.context import items_line, recent_lines
 from second_brain.core.coaches import Coach, coach_for
 from second_brain.core.fallback import fallback_parse
+from second_brain.core.intake import IdeaCapture, parse_idea
 from second_brain.core.markers import Markers, extract_markers
 from second_brain.core.model import (
     CONFIDENCE_THRESHOLD,
@@ -86,7 +87,7 @@ from second_brain.core.render import (
     voiced_reply,
 )
 from second_brain.core.timeutil import iso_week, local_date, long_day, next_monday, to_db
-from second_brain.store.repo import Store
+from second_brain.store.repo import Store, idea_marker
 
 log = logging.getLogger(__name__)
 
@@ -291,6 +292,12 @@ class Dispatcher:
             if self.state.slice_is_plan:
                 return self._slice(AskFilter(), now, op, 0)
             return self._slice(self.state.slice_filter, now, op, self.state.slice_offset + 5)
+        idea = parse_idea(text, local_date(now, self.store.tz))
+        if idea is not None:
+            op = self.store.record_message(
+                "in", text, now, telegram_message_id, parsed_intent={"intent": "idea"}
+            )
+            return [self._idea(idea, now, op)]
         shortcut = self._shortcut(text, now)
         if shortcut is not None:
             op = self.store.record_message(
@@ -533,6 +540,45 @@ class Dispatcher:
                 for spec in specs
             ]
         return [Reply(noted_text(notes), [[Button("Undo", f"undo:{op}")]])]
+
+    def _idea(self, idea: IdeaCapture, now: datetime, op: int) -> Reply:
+        """'idea: ...' is kept as an idea note by code, with no model call. One tap makes it a
+        task on the table."""
+        note = self.store.notes.add_note(
+            "idea", idea.text, now=now, resurface_on=idea.resurface_on, source_message_id=op
+        )
+        again = f", see again {long_day(note.resurface_on)}" if note.resurface_on else ""
+        return Reply(
+            f"Idea kept: {note.text} (idea{again})",
+            [[Button("Undo", f"undo:{op}"), Button("Make it a task", f"ideatask:{note.id}")]],
+        )
+
+    def _idea_to_task(self, note_id: int, now: datetime, op: int) -> Reply:
+        """File a kept idea as a someday task (P4) in the inbox; the idea note stays."""
+        note = self.store.notes.get(note_id)
+        if note is None or note.kind != "idea" or not self.store.notes.is_active(note_id):
+            return Reply("That idea is no longer kept.")
+        existing = self.store.item_from_idea(note_id)
+        if existing is not None:
+            return Reply(f"Already on the table: #{existing.id} {existing.title}")
+        inbox = self.store.project_by_slug("inbox")
+        assert inbox is not None, "the inbox system project is seeded by migration 001"
+        item_id = self.store.create_item(
+            title=note.text,
+            project_id=inbox.id,
+            priority=4,
+            estimate_min=DEFAULT_ESTIMATE,
+            energy="light",
+            soft_deadline=None,
+            tag_confidence=0.5,
+            source_message_id=op,
+            now=now,
+            op=op,
+            notes=idea_marker(note_id),
+        )
+        item = self.store.get_item(item_id)
+        assert item is not None
+        return Reply(filed_text(item, low_confidence=False), filed_buttons(item.id, op, []))
 
     async def _recall(
         self, parsed: ParsedMessage, text: str, now: datetime, op: int, brain: Brain | None
@@ -1368,6 +1414,8 @@ class Dispatcher:
             return [self._habit_done(int(args[0]), now)]
         if verb == "nudge":
             return [self._nudge_tap(int(args[0]), args[1], now, op)]
+        if verb == "ideatask":
+            return [self._idea_to_task(int(args[0]), now, op)]
 
         item = self.store.get_item(int(args[0]))
         if item is None:

@@ -56,6 +56,11 @@ SELECT p.*, a.slug AS area_slug FROM projects p LEFT JOIN areas a ON a.id = p.ar
 """
 
 
+def idea_marker(note_id: int) -> str:
+    """What a task made from an idea note carries in its notes, so the idea files only once."""
+    return f"from idea note {note_id}"
+
+
 @dataclass(frozen=True)
 class UndoneChange:
     item_id: int
@@ -428,6 +433,15 @@ class Store:
         ).fetchone()
         return _row_to_item(row) if row else None
 
+    def item_from_idea(self, note_id: int) -> Item | None:
+        """The open task an idea note was made into with its "Make it a task" button, if any."""
+        row = self.conn.execute(
+            _ITEM_SELECT + " WHERE i.notes = ? AND i.status NOT IN ('dropped', 'done')"
+            " ORDER BY i.id DESC",
+            (idea_marker(note_id),),
+        ).fetchone()
+        return _row_to_item(row) if row else None
+
     def mutate_item(
         self,
         item_id: int,
@@ -674,6 +688,37 @@ class Store:
             return None
         payload = json.loads(row["payload"])
         return {"mode": row["mode"], **payload, "shown_at": row["updated_at"]}
+
+    # -- intake log ---------------------------------------------------------------------
+
+    def log_intake(
+        self,
+        kind: str,
+        message_id: int,
+        payload: Mapping[str, Any],
+        now: datetime,
+        *,
+        status: str,
+        file_path: str | None = None,
+        file_unique_id: str | None = None,
+        detail: str | None = None,
+    ) -> int:
+        """Record one contact, pin, photo or forward as it arrived (migration 005)."""
+        cur = self.conn.execute(
+            "INSERT INTO intake_log (kind, message_id, payload, file_path, file_unique_id,"
+            " status, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                kind,
+                message_id,
+                json.dumps(dict(payload), ensure_ascii=False, default=str),
+                file_path,
+                file_unique_id,
+                status,
+                detail,
+                to_db(now),
+            ),
+        )
+        return int(cur.lastrowid or 0)
 
     # -- spend ledger -------------------------------------------------------------------
 
