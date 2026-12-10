@@ -2,6 +2,9 @@
 
 Code decides: `core.push.decide` says whether a kind may go out now (daily cap, quiet hours,
 rest days, catch-up until noon), and `core.push.plan_nudge` picks the one item worth a nudge.
+The policy is read on every tick: the env defaults with the dials he turned from the chat, so
+a change takes effect on the next tick. On Sundays code assembles the week's facts and the
+review model words the review.
 The brain only words what was decided, through the same budget gate and ledger as every other
 Claude call; when it cannot speak the plain text goes out instead. Telegram-free: the caller
 hands in `send`, so the whole engine is tested without a bot.
@@ -14,6 +17,7 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timedelta
 
 from second_brain.bot.dispatch import EVENING_WORDS, PUSH_OP, Dispatcher
+from second_brain.bot.knowing import refresh_profile, week_facts
 from second_brain.core.push import (
     PUSH_KINDS,
     DayFacts,
@@ -30,6 +34,7 @@ from second_brain.core.render import (
     nudge_text,
     voiced_reply,
 )
+from second_brain.core.review import facts_lines, review_text, review_week
 from second_brain.core.timeutil import local_date
 
 log = logging.getLogger(__name__)
@@ -40,11 +45,15 @@ HISTORY_DAYS = 60
 
 
 class Pusher:
-    def __init__(self, dispatcher: Dispatcher, policy: PushPolicy, *, enabled: bool = True) -> None:
+    def __init__(self, dispatcher: Dispatcher, *, enabled: bool = True) -> None:
         self.dispatcher = dispatcher
         self.store = dispatcher.store
-        self.policy = policy
         self.enabled = enabled
+
+    @property
+    def policy(self) -> PushPolicy:
+        """The policy in force now: the env defaults with his dials from the chat applied."""
+        return self.dispatcher.current_push_policy()
 
     def facts(self, now: datetime) -> DayFacts:
         today = local_date(now, self.store.tz)
@@ -56,6 +65,7 @@ class Pusher:
             sent_count=len(sent),
             plan_seen=self.dispatcher.plan_seen(now),
             last_inbound=self.store.last_inbound_at(),
+            review_pending=self.store.review_for(review_week(today)) is None,
         )
 
     async def tick(self, send: Send) -> list[PushKind]:
@@ -68,8 +78,9 @@ class Pusher:
         self.store.ensure_rest_days(today, self.dispatcher.rng, now)
         self.store.resolve_nudges(today, now)
         sent: list[PushKind] = []
+        policy = self.policy
         for kind in PUSH_KINDS:
-            decision = decide(kind, self.facts(now), self.policy)
+            decision = decide(kind, self.facts(now), policy)
             if not decision.send:
                 continue
             if await self._push(kind, now, send):
@@ -85,6 +96,8 @@ class Pusher:
             return await self._send(kind, replies, send)
         if kind == "evening":
             return await self._send(kind, await self._evening(now), send)
+        if kind == "review":
+            return await self._review(now, send)
         return await self._nudge(now, send)
 
     async def _send(self, kind: PushKind, replies: list[Reply], send: Send) -> bool:
@@ -110,6 +123,25 @@ class Pusher:
             if said.text is not None:
                 return [voiced_reply(said.text, None, buttons)]
         return [Reply(plain, buttons)]
+
+    async def _review(self, now: datetime, send: Send) -> bool:
+        """The Sunday review: the profile refreshed, the week's facts assembled by code, then
+        worded by the review model (the plain review when it cannot speak). Kept, so it goes
+        out once for the week."""
+        week = review_week(local_date(now, self.store.tz))
+        refresh_profile(self.store, now)
+        facts = week_facts(self.store, week, now)
+        lines = facts_lines(facts)
+        reply, model = Reply(review_text(facts)), None
+        brain = self.dispatcher.brain
+        if brain is not None:
+            said = await brain.review(now, lines)
+            if said.text is not None:
+                reply, model = Reply(said.text), said.model
+        if not await self._send("review", [reply], send):
+            return False
+        self.store.save_review(week, "\n".join(lines), reply.text, model, now)
+        return True
 
     async def _nudge(self, now: datetime, send: Send) -> bool:
         today = local_date(now, self.store.tz)

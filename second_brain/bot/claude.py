@@ -126,8 +126,9 @@ class ClaudeParser:
 class ClaudeVoice:
     """Free-text speech for the brain, through the budget gate and the model tiers.
 
-    A deep utterance (coaching) falls back to the cheap model when the deep share of the month
-    is used up; when even the cheap model would pass the cap, BudgetExhaustedError reaches the
+    A deep utterance (coaching, and the Sunday review on its own model) falls back to the cheap
+    model when the deep share of the month is used up; when even the cheap model would pass the
+    cap, BudgetExhaustedError reaches the
     caller, which then answers the Phase 1 way, without Claude.
     """
 
@@ -142,7 +143,8 @@ class ClaudeVoice:
         tiers: list[Tier] = ["deep", "cheap"] if utterance.tier == "deep" else ["cheap"]
         size = len(utterance.system) + len(utterance.brief)
         for n, tier in enumerate(tiers):
-            model = self.models[tier]
+            model = utterance.model if tier == utterance.tier and utterance.model else None
+            model = model or self.models[tier]
             estimate = estimate_cost(model, size, utterance.max_tokens)
             if self.budget is not None:
                 try:

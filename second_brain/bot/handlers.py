@@ -54,7 +54,7 @@ from second_brain.core.render import Reply
 log = logging.getLogger(__name__)
 
 Ctx = ContextTypes.DEFAULT_TYPE
-COMMANDS = ("help", "start", "mood", "projects", "today")
+COMMANDS = ("help", "start", "mood", "projects", "today", "settings", "profile")
 # Telegram's limit is 4096 characters a message; leave room for safety.
 MAX_MESSAGE = 4000
 # Telegram shows "typing..." for about 5 seconds per chat action.

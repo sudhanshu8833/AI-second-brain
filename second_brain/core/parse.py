@@ -2,8 +2,9 @@
 
 Every message is classified before anything is filed: one or more tasks to file (`dump`), one
 or more things to remember (`note`), a question about what he told it before (`recall`), a
-question or command about the table (`ask`, `start`, `undo`, `retract`, ...), or the captain
-simply talking (`talk`). Talk is answered, never filed.
+question or command about the table (`ask`, `start`, `undo`, `retract`, ...), a change to how
+and when the bot writes first (`settings`), or the captain simply talking (`talk`). Talk is
+answered, never filed.
 
 This module only defines the schema and builds the prompt. The Claude call and the recorded
 fixtures live in `second_brain.bot.claude`, behind the `Parser` protocol.
@@ -20,6 +21,7 @@ from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, Field
 
+from second_brain.core.dials import Dial
 from second_brain.core.model import (
     ENERGIES,
     ENERGY_SYNONYMS,
@@ -45,6 +47,7 @@ Intent = Literal[
     "edit",
     "note",
     "recall",
+    "settings",
     "undo",
     "retract",
     "help",
@@ -56,6 +59,8 @@ Struggle = Literal["low", "stuck", "overwhelmed"]
 
 # One message keeps at most this many notes.
 MAX_NOTES = 10
+# One message turns at most this many dials.
+MAX_SETTINGS = 8
 # One message files at most this many tasks (the receipt says so when it hits the cap); past
 # it, a message is more likely a paste than a dump.
 MAX_TASKS = 20
@@ -104,6 +109,13 @@ class NoteSpec(BaseModel):
     resurface_on: date | None = None
 
 
+class SettingSpec(BaseModel):
+    """One dial he turns, with the value in his words; code parses and validates it."""
+
+    dial: Dial
+    value: str
+
+
 class ParsedMessage(BaseModel):
     intent: Intent
     # dump: one entry per thing to file, in the captain's order
@@ -112,6 +124,8 @@ class ParsedMessage(BaseModel):
     notes: list[NoteSpec] = Field(default_factory=list)
     # recall: the words to search his notes for ("raj", "bhopal plot")
     query: str | None = None
+    # settings: the dials he turns; empty when he asks what they are
+    settings: list[SettingSpec] = Field(default_factory=list)
     # ask / mood
     minutes_available: int | None = None
     mood_energy: EnergyTag | None = None
@@ -207,6 +221,11 @@ class WireNote(BaseModel):
         )
 
 
+class WireSetting(BaseModel):
+    dial: Dial
+    value: str
+
+
 class WireMessage(BaseModel):
     """ParsedMessage as Claude writes it. Unused fields are "", 0 or []."""
 
@@ -214,6 +233,7 @@ class WireMessage(BaseModel):
     tasks: list[WireTask]
     notes: list[WireNote]
     query: str
+    settings: list[WireSetting]
     minutes_available: int
     mood_energy: WireEnergy
     project_filter: str
@@ -240,6 +260,13 @@ class WireMessage(BaseModel):
             tasks=tasks if intent == "dump" else [],
             notes=notes if intent == "note" else [],
             query=_text(self.query) if intent == "recall" else None,
+            settings=[
+                SettingSpec(dial=w.dial, value=w.value.strip())
+                for w in self.settings[:MAX_SETTINGS]
+                if w.value.strip()
+            ]
+            if intent == "settings"
+            else [],
             minutes_available=self.minutes_available if self.minutes_available > 0 else None,
             mood_energy=self.mood_energy or None,
             project_filter=_slug(self.project_filter),
@@ -355,8 +382,18 @@ _INTENTS = """\
   dentist?", "any ideas for content?". Set `query` to the few words to search for, his names
   and nouns ("raj", "plot", "bar decide", "dentist", "content ideas"), and project_filter when
   he names a project.
-- weekly, assign, edit: weekly report; naming this week's items; changing an item's fields by
-  text ("41 is deep not admin").
+- settings: he changes how or when you write to him first, or asks what that is set to:
+  "send the morning note at 7:30", "evening close at 9:30pm", "quiet hours 11pm to 7am",
+  "no more nudges", "nudges back on", "at most 2 messages a day", "sunday review at 7pm",
+  "skip the sunday review", "morning back to the default", "what are my settings?". One entry
+  in `settings` per dial he turns: dial is one of morning_at (the morning note), evening_at
+  (the evening close), nudge_at (when the daily nudge window opens), review_at (the Sunday
+  review's time), quiet_hours (no nudge in this window), nudges (the daily nudge on or off),
+  review (the Sunday review on or off), daily_cap (most unasked messages a day). value is his
+  value: a time ("07:30", "21:30"), a window ("23:00-07:00"), "on" or "off", a number, or
+  "default" to go back to the usual. settings is [] when he only asks what they are.
+- weekly, assign, edit: weekly report ("how was my week?"); naming this week's items; changing
+  an item's fields by text ("41 is deep not admin").
 
 Task or talk: a concrete thing he could do or must remember is a dump; talk about the
 conversation, about you, or about himself is talk. Use the recent conversation to tell: a reply
@@ -411,7 +448,8 @@ energy") is a light mood_energy, not a struggle. Otherwise "".
 
 Output: fill every field. A field that does not apply is "" (text), 0 (numbers) or [] (lists);
 tasks is [] unless the intent is dump; notes is [] unless the intent is note; query is ""
-unless the intent is recall; confidence is 1 when it does not apply.
+unless the intent is recall; settings is [] unless the intent is settings; confidence is 1
+when it does not apply.
 
 Item references: "#41" or a bare number larger than the last list is an id; a number that
 matches the last list shown is a list_number; words are a title; "that"/"it" is that.

@@ -17,6 +17,8 @@ from second_brain.core.push import CATCH_UP_UNTIL, PushPolicy, Window
 # The everyday voice (filing every message) and the one kept for rare deep moments.
 DEFAULT_MODEL_CHEAP = "claude-haiku-5-5"
 DEFAULT_MODEL_DEEP = "claude-opus-5-5"
+# The one weekly deep moment: the Sunday review.
+DEFAULT_MODEL_REVIEW = "claude-sonnet-5-5"
 DEFAULT_MONTHLY_BUDGET_USD = 20.0
 DEFAULT_VOICE_MAX_SECONDS = 180
 # Largest photo it reads, in megabytes. The API takes images up to 5 MB; Telegram lets a bot
@@ -46,6 +48,7 @@ class Config(StoreConfig):
     anthropic_api_key: str
     model_cheap: str = DEFAULT_MODEL_CHEAP
     model_deep: str = DEFAULT_MODEL_DEEP
+    model_review: str = DEFAULT_MODEL_REVIEW
     monthly_budget_usd: float = DEFAULT_MONTHLY_BUDGET_USD
     # What the brain calls him. Empty: his Telegram first name.
     captain_name: str = ""
@@ -99,7 +102,8 @@ def _flag(env: Mapping[str, str], name: str, default: bool) -> bool:
 
 
 def load_push_policy(env: Mapping[str, str]) -> PushPolicy:
-    """SB_MORNING_AT, SB_EVENING_AT, SB_NUDGE_AT, SB_QUIET_HOURS and SB_PUSH_DAILY_CAP."""
+    """SB_MORNING_AT, SB_EVENING_AT, SB_NUDGE_AT, SB_REVIEW_AT, SB_QUIET_HOURS and
+    SB_PUSH_DAILY_CAP: the defaults; his dials from the chat override them at run time."""
     default = PushPolicy()
     quiet = default.quiet
     quiet_raw = env.get("SB_QUIET_HOURS", "").strip()
@@ -122,6 +126,7 @@ def load_push_policy(env: Mapping[str, str]) -> PushPolicy:
         morning_at=_clock(env, "SB_MORNING_AT", default.morning_at),
         evening_at=_clock(env, "SB_EVENING_AT", default.evening_at),
         nudge_at=_clock(env, "SB_NUDGE_AT", default.nudge_at),
+        review_at=_clock(env, "SB_REVIEW_AT", default.review_at),
         quiet=quiet,
         daily_cap=cap,
     )
@@ -182,6 +187,7 @@ def load_config(env: Mapping[str, str] | None = None) -> Config:
         anthropic_api_key=_required(source, "ANTHROPIC_API_KEY"),
         model_cheap=model_cheap,
         model_deep=_optional(source, "SB_MODEL_DEEP", DEFAULT_MODEL_DEEP),
+        model_review=_optional(source, "SB_MODEL_REVIEW", DEFAULT_MODEL_REVIEW),
         monthly_budget_usd=budget,
         captain_name=source.get("SB_CAPTAIN_NAME", "").strip(),
         whisper_bin=source.get("SB_WHISPER_BIN", "").strip(),

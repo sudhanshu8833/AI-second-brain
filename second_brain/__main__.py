@@ -42,8 +42,16 @@ def build_app(config: Config) -> Application:  # type: ignore[type-arg]
         record_path=Path(record) if record else None,
     )
     voice = ClaudeVoice(client, {"cheap": config.model_cheap, "deep": config.model_deep}, budget)
-    brain = Brain(store, voice, cap_usd=config.monthly_budget_usd, name=config.captain_name)
-    dispatcher = Dispatcher(store, parser, brain=brain)
+    brain = Brain(
+        store,
+        voice,
+        cap_usd=config.monthly_budget_usd,
+        name=config.captain_name,
+        review_model=config.model_review,
+    )
+    dispatcher = Dispatcher(
+        store, parser, brain=brain, push_policy=config.push, push_enabled=config.push_enabled
+    )
     reader = ClaudeReader(client, config.model_cheap, config.model_vision, budget)
     intake = Intake(
         dispatcher, reader, config.photo_dir, photo_max_bytes=int(config.photo_max_mb * 1_000_000)
@@ -59,7 +67,7 @@ def build_app(config: Config) -> Application:  # type: ignore[type-arg]
         voice_max_seconds=config.voice_max_seconds,
         intake=intake,
     )
-    pusher = Pusher(dispatcher, config.push, enabled=config.push_enabled)
+    pusher = Pusher(dispatcher, enabled=config.push_enabled)
     register_jobs(app, dispatcher, pusher, config.allowed_chat_id)
     return app
 

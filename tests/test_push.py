@@ -74,9 +74,15 @@ def bot(store: Store, parser: object, clock: Clock, voice: FakeVoice) -> Dispatc
     return _dispatcher(store, parser, clock, brain)  # type: ignore[arg-type]
 
 
+def make_pusher(bot: Dispatcher, policy: PushPolicy, *, enabled: bool = True) -> Pusher:
+    """A pusher whose env defaults are `policy` (the dispatcher holds them, for the dials)."""
+    bot.push_policy = policy
+    return Pusher(bot, enabled=enabled)
+
+
 @pytest.fixture
 def pusher(bot: Dispatcher) -> Pusher:
-    return Pusher(bot, PushPolicy())
+    return make_pusher(bot, PushPolicy())
 
 
 @pytest.fixture
@@ -294,7 +300,8 @@ async def test_snooze_keeps_the_item_quiet_for_three_days(
     snooze = outbox.last.buttons[1][0].data
     [reply] = await bot.handle_tap(snooze)
     assert reply.text.endswith("alone until Sun 13 Dec.")
-    for day, expect in ((11, []), (12, []), (13, ["nudge"])):
+    # Sun 13 Dec is review Sunday, which takes no nudge; Monday it comes.
+    for day, expect in ((11, []), (12, []), (13, []), (14, ["nudge"])):
         clock.now = at(14, day=date(2026, 12, day))
         assert await pusher.tick(outbox) == expect
 
@@ -355,7 +362,7 @@ async def test_a_lower_daily_cap_is_obeyed(
     bot: Dispatcher, outbox: Outbox, store: Store, clock: Clock
 ) -> None:
     add(store, "Check the RERA approval", "bhopal-land", due=DAY)
-    pusher = Pusher(bot, PushPolicy(daily_cap=2))
+    pusher = make_pusher(bot, PushPolicy(daily_cap=2))
     sent = []
     for hh in range(24):
         clock.now = at(hh)
@@ -369,7 +376,7 @@ async def test_nothing_goes_out_in_quiet_hours_but_the_fixed_digests(
     """Every minute of a day with a nudge always due: only the digests ever land in 22-08."""
     add(store, "Check the RERA approval", "bhopal-land", due=DAY)
     policy = PushPolicy(nudge_at=time(5), evening_at=time(22, 30))
-    pusher = Pusher(bot, policy)
+    pusher = make_pusher(bot, policy)
     when: dict[str, time] = {}
     for minute in range(24 * 60):
         clock.now = at(0) + timedelta(minutes=minute)
@@ -383,7 +390,7 @@ async def test_turned_off_it_sends_nothing(
     bot: Dispatcher, outbox: Outbox, store: Store, clock: Clock, voice: FakeVoice
 ) -> None:
     add(store, "Check the RERA approval", "bhopal-land", due=DAY)
-    pusher = Pusher(bot, PushPolicy(), enabled=False)
+    pusher = make_pusher(bot, PushPolicy(), enabled=False)
     for hh in range(24):
         clock.now = at(hh)
         assert await pusher.tick(outbox) == []
@@ -417,7 +424,7 @@ async def test_unasked_messages_pass_the_budget_gate_and_are_booked(
     bot = _dispatcher(store, parser, clock, Brain(store, voice, cap_usd=20.0))  # type: ignore[arg-type]
     add(store, "Check the RERA approval", "bhopal-land", due=DAY)
     outbox = Outbox()
-    pusher = Pusher(bot, PushPolicy())
+    pusher = make_pusher(bot, PushPolicy())
     for hh in (7, 13, 21):
         clock.now = at(hh)
         await pusher.tick(outbox)
@@ -436,7 +443,7 @@ async def test_past_the_budget_the_plain_text_still_goes_out(
     bot = _dispatcher(store, parser, clock, Brain(store, voice, cap_usd=0.0))  # type: ignore[arg-type]
     item = add(store, "Check the RERA approval", "bhopal-land", due=DAY)
     outbox = Outbox()
-    pusher = Pusher(bot, PushPolicy())
+    pusher = make_pusher(bot, PushPolicy())
     assert await pusher.tick(outbox) == ["morning"]
     assert "Today, Thu 10 Dec · focus" in outbox.last.text
     clock.now = at(13)
@@ -530,6 +537,6 @@ async def test_the_push_job_sends_to_his_chat_and_records_what_it_sent(
 
 def test_turned_off_no_push_job_is_registered(bot: Dispatcher) -> None:
     app = Application.builder().token("123:TEST").build()
-    register_jobs(app, bot, Pusher(bot, PushPolicy(), enabled=False), 1001)
+    register_jobs(app, bot, make_pusher(bot, PushPolicy(), enabled=False), 1001)
     assert app.job_queue is not None
     assert "push" not in [j.name for j in app.job_queue.jobs()]

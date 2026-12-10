@@ -18,6 +18,8 @@ It also remembers: "remember that ..." keeps a typed note (person, place, idea, 
 decision, feeling), and "what do I know about Raj?" finds it again (see Memory notes).
 And it takes things as life sends them: a shared contact, a location pin, a photo, a forwarded
 message or a quick "idea: ..." each becomes the right notes and any follow-up (see Intake).
+And it gets to know him: a weekly profile code keeps from his notes and days, his feelings
+over time, a Sunday review of his week, and dials he turns from the chat (see Knowing him).
 
 The brain is split in two. The deterministic spine (code) owns what exists, the load and
 selection, ranking, the rest-day calendar and money. Claude owns understanding, voice, mood
@@ -36,8 +38,12 @@ second_brain/
            notes.py (memory notes: kinds, search terms, how a note reads),
            intake.py (what a contact, pin, photo, forward or quick idea becomes, and the
            photo and forward read schemas), voice.py (the brain's persona, ground rules and
-           briefs, and the context block it reads), coaches.py (the easing coach; area coaches plug in here), push.py (the
-           push policy: daily cap, quiet hours, catch-up; and the nudge planner)
+           briefs, and the context block it reads), coaches.py (the easing coach; area
+           coaches plug in here), push.py (the push policy: daily cap, quiet hours,
+           catch-up; and the nudge planner),
+           dials.py (the push dials he turns from the chat), feelings.py (his feelings
+           series and its summary), profile.py (the weekly profile), review.py (the
+           Sunday review's facts)
   store/   SQLite (WAL, UTC text times): db.py (connect, migrations), repo.py (queries),
            notes.py (memory notes: add_note, recall over FTS5, Undo)
   bot/     dispatch.py (ParsedMessage -> change -> reply, no Telegram), claude.py (the only
@@ -47,13 +53,15 @@ second_brain/
            compact snapshot the voice reads), budget.py (the monthly gate and spend ledger),
            transcribe.py (voice notes to text, locally: ffmpeg + whisper.cpp),
            push.py (the push engine at run time: policy -> compose -> send),
+           knowing.py (reads the store for the profile, feelings and the week's facts),
            handlers.py (python-telegram-bot)
   jobs/    scheduled jobs: the rest-day roll just after midnight, the push tick every minute
   inbound.py  push a to-do in from another project (see below)
 migrations/  numbered SQL; 001 creates the MVP tables, 002 the alive-engine spine, 003 the
              push engine (push_log, nudge_log, evening_words), 004 the memory notes and their
-             FTS5 index, 005 the intake log. Applied versions are kept in schema_migrations, so a lower number
-             merged later still runs.
+             FTS5 index, 005 the intake log, 006 knowing him (feelings, profiles,
+             profile_pins, weekly_reviews, and the review kind in push_log). Applied versions
+             are kept in schema_migrations, so a lower number merged later still runs.
 launchd/     com.sid.second-brain.plist for the Mac
 tests/       pytest, with recorded Claude fixtures in tests/fixtures/
 ```
@@ -66,7 +74,8 @@ question and not a task. Speaking: `ClaudeVoice` puts what code decided into wor
 compact snapshot (today's plan and its reasons, progress, open counts, the few items next in
 line, overdue items, habit streaks, the month's spend and the last few messages, never the
 whole history). Mornings, table replies and talk use the cheap model; only the easing coach
-uses the deep one. Ranking, load and every number shown are code.
+(Opus) and the Sunday review (Sonnet) use a deep one. Ranking, load and every number shown are
+code.
 
 The schema sent to the API is `WireMessage`: flat, every field required, no nullable or
 union fields ("nothing" is `""`, `0` or `[]`), converted to `ParsedMessage` in code. The API
@@ -156,12 +165,15 @@ Telegram, API key, `SB_DB_PATH` and `SB_TZ` settings, `.env.example` lists:
   message and voices mornings, table replies and talk.
 - `SB_MODEL_DEEP` (default `claude-opus-5-5`): the rare deep moments, today the easing
   coach. When the deep share of the cap is used up the coach speaks with the cheap model.
+- `SB_MODEL_REVIEW` (default `claude-sonnet-5-5`): the Sunday review, the one weekly deep
+  moment. It counts against the same 80% deep share and falls back to the cheap model past
+  it.
 - `SB_CAPTAIN_NAME` (default empty): what the brain calls him. Empty means his Telegram
   first name.
 - `SB_PUSH_ENABLED` (default 1): the push engine. 0 means nothing is ever sent unasked.
 - `SB_MORNING_AT` (default 07:00, before 12:00), `SB_NUDGE_AT` (13:00) and `SB_EVENING_AT`
   (21:00): local times of the morning note, the start of the nudge window and the evening
-  close (which also ends the nudge window).
+  close (which also ends the nudge window). `SB_REVIEW_AT` (18:00): the Sunday review.
 - `SB_QUIET_HOURS` (default 22:00-08:00): no nudge in this window. The two fixed digests
   keep the times set above, inside it or not.
 - `SB_PUSH_DAILY_CAP` (default 3): the most unasked messages in a local calendar day.
@@ -169,6 +181,9 @@ Telegram, API key, `SB_DB_PATH` and `SB_TZ` settings, `.env.example` lists:
 - `SB_PHOTO_DIR` (default: a `photos` folder beside `SB_DB_PATH`): where photos are kept.
 - `SB_PHOTO_MAX_MB` (default 5, at most 5, the API's limit for one image): the largest photo
   it takes; a bigger one is refused with a short reply before it is downloaded.
+
+The push times, quiet hours, the cap and the nudge and review switches are defaults: what he
+sets from the chat is stored in the database and wins (see Knowing him).
 
 ## Voice notes (local transcription)
 
@@ -241,6 +256,9 @@ a restart never sends anything twice and a machine that slept catches up.
   answered by the end of its day counts as ignored (or "acted" if he touched the item some
   other way), and a kind ignored twice in a row is demoted, so it only goes out when nothing
   else qualifies.
+- The Sunday review at `SB_REVIEW_AT` on Sundays (see Knowing him). No nudge on review
+  Sunday. On a rest-day Sunday, or if the machine slept through it, it is caught up on Monday
+  morning, outside quiet hours, until noon; it goes out once per week.
 - Hard limits, in code: `SB_PUSH_DAILY_CAP` unasked messages a day (default 3), no nudge in
   quiet hours, and on a rest day only the rest note.
 
@@ -363,12 +381,44 @@ The reads go through the same budget gate and ledger as every other call (purpos
 and `gist`). Other code can reuse the pieces: `core.intake` turns a contact, pin, photo read
 or forward read into note drafts, and `bot.intake.Intake` files them.
 
+## Knowing him
+
+Code builds all of this; Claude only words the review and reads the profile.
+
+- **Weekly profile.** Once a week (at the midnight job, and before each review) code rebuilds
+  a compact profile from his notes and days: the projects his time went to, the people and
+  places he talks about with the latest thing said, words that keep coming up, his latest
+  decisions and ideas, his habits over four weeks and how he felt. No model call. It sits in
+  the voice's cached system prompt, so every reply is grounded in who he is. /profile shows
+  it; "/profile <a line>" adds his own line, which outranks anything inferred; "/profile drop
+  2" removes one.
+- **Feelings over time.** The series is what he said: his evening word, each time he said he
+  was low, stuck or overwhelmed (stored in `feelings`), and the feelings he asked it to keep
+  (feeling notes; an undone note leaves the series). Code summarises a window (evening words,
+  struggles, and a lighter/steady/heavier trend against the window before); every brief sees
+  the last 7 and 30 days, so "how have I been this month?" is answered from facts. No
+  diagnosis.
+- **Sunday review.** At `SB_REVIEW_AT` on Sundays code assembles the week (done and where,
+  planned and carried over, habits, feelings, notes kept, nudges and what became of them, what
+  is due next week, notes set to resurface) and the review model (`SB_MODEL_REVIEW`, Sonnet)
+  reflects on it with his profile, through the budget gate at the deep tier; past the budget
+  the plain review goes out. Each review is kept in `weekly_reviews`. "How was my week?"
+  answers any day with this week so far, in code's plain words.
+- **Dials from the chat.** "Morning note at 7:30", "evening close at 9:30pm", "nudge from 2pm",
+  "quiet hours 11pm to 7am", "no more nudges", "skip the Sunday review", "review at 7pm", "at
+  most 2 messages a day", "morning back to default". The reading names the dial and his value;
+  code parses and validates it against the whole policy (the morning before noon, the nudge
+  window before the evening close, a cap of 0 to 6), stores it in `settings` (`push.*`), and
+  says the change back with a "Put it back" button. The push engine applies the stored dials
+  on every tick, so a change holds from the next minute. /settings, or "what are my
+  settings?", shows them.
+
 ## Not built yet
 
 Next for the brain: specialist and area coaches beside the easing one (a physique coach for
 Self & lifestyle, a career coach for Income engines; `core/coaches.py` is where they plug
-in), ideas and notes that resurface on their date (the date is stored, nothing brings them
-back yet), PDFs and other files, and a weekly profile written from the notes.
+in), PDFs and other files, and ideas and notes that resurface on their date (the date is
+stored, nothing brings them back yet; the Sunday review lists the ones due next week).
 
-Later slices: weekly load (Monday prompt, carryover, Sunday report and review), tunables from
-Telegram (push times, quiet hours, fewer nudges), buckets view, backups, Goals mirroring.
+Later slices: weekly load (Monday prompt, carryover), setting next week by taps from the
+review, buckets view, backups, Goals mirroring.

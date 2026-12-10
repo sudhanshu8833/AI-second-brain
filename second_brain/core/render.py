@@ -35,7 +35,10 @@ I'm your second brain. I keep your to-dos, projects and dreams, and every day I 
 the few that matter. I never change anything on my own.
 
 I write first a few times a day at most: your plan in the morning, a short close in the
-  evening, and now and then one nudge about something due or forgotten, with buttons.
+  evening, and now and then one nudge about something due or forgotten, with buttons. On
+  Sundays, a review of your week. Change any of it by telling me: "morning note at 7:30",
+  "quiet hours 11pm to 7am", "no more nudges", "at most 2 messages a day"; /settings shows
+  them all.
 
 Your day: "what's on my table" (or /today) walks you through today's plan: your daily habits
   plus about 3 tasks from at most 2 work areas. A few days a month are rest days.
@@ -55,8 +58,9 @@ Share things too: a contact (kept as a person), a location pin (a place), a phot
   whiteboard or receipt (I read it and keep what matters, plus a to-do if it asks for one), or
   a forwarded message (its gist, under who sent it). "idea: ..." keeps an idea; add "next week"
   to see it again.
-Talk to me: "why these?", "how am I doing today?", "what have I spent this month?",
-  or just tell me how you're feeling. Low day? Say so, and we'll start slow.
+Talk to me: "why these?", "how am I doing today?", "how was my week?", "what have I spent
+  this month?", or just tell me how you're feeling. Low day? Say so, and we'll start slow.
+What I know about you: /profile shows it; "/profile <a line>" corrects it in your words.
 Mood: "I'm fried", "feeling sharp", or /mood. It lasts 3 hours and shapes what I show you.
 
 Priorities: P1 now, P2 this week, P3 soon, P4 someday.
@@ -64,8 +68,6 @@ Areas: income, investments, self (daily), skills. /projects lists projects by ar
   update, send /projects with one per line: slug | Title | importance 1-5 | keyword, kw | area"""
 
 NOT_YET_TEXT = {
-    "weekly": "The weekly review isn't built yet. For now, \"what's on my table\" shows where "
-    "things stand.",
     "assign": "Planning the week isn't built yet, so everything stays on the table for now.",
 }
 
