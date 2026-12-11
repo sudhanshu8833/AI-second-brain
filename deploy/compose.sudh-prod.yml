@@ -1,0 +1,40 @@
+# The second-brain service for SUDH-prod. Paste the `second-brain` block under `services:` in
+# /srv/sudh-prod/compose.yml (paths are relative to /srv/sudh-prod). Runbook: DEPLOY.md.
+#
+# It only makes outbound connections (Telegram long polling, the Anthropic API), so it has no
+# published port and no caddy route.
+services:
+  second-brain:
+    build:
+      context: ./second-brain
+    image: second-brain:latest
+    container_name: second-brain
+    restart: unless-stopped
+    init: true
+    # The secrets (TELEGRAM_BOT_TOKEN, TELEGRAM_ALLOWED_CHAT_ID, ANTHROPIC_API_KEY) and any
+    # tuning. Lives only on the server, mode 600, outside the rsync target.
+    env_file: ./second-brain.env
+    # Container paths. These win over the env file, so a .env copied from the Mac (with Mac
+    # paths in it) cannot point the bot at the wrong place.
+    environment:
+      SB_DB_PATH: /data/sb.sqlite
+      SB_PHOTO_DIR: /data/photos
+      SB_TZ: Asia/Kolkata
+      SB_WHISPER_BIN: /usr/local/bin/whisper-cli
+      SB_WHISPER_MODEL: /opt/whisper/ggml-base.en.bin
+    # The SQLite database (plus its WAL files) and the photos. A host folder outside the rsync
+    # target, owned by the container user (uid 10001), so it survives rebuilds and --delete.
+    volumes:
+      - ./second-brain-data:/data
+    # Idle the bot is small; a voice note briefly adds ffmpeg and whisper-cli (measured peak
+    # about 415 MB for a 142 s note). The cap keeps a runaway transcription from squeezing
+    # latency-labs on the 2 GB box: past it the kernel kills whisper-cli, not the bot, and the
+    # captain gets the usual "couldn't transcribe" reply. Numbers in DEPLOY.md.
+    mem_limit: 640m
+    memswap_limit: 640m
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

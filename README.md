@@ -136,8 +136,13 @@ them. What it cannot beat, and the backstops:
 Only one process may poll the bot token. Stop any copy started by hand before installing the
 daemon (and `launchctl bootout` the daemon before running one by hand).
 
-On a server the code and `.env` are the same; only the runner differs. A systemd unit
-(`/etc/systemd/system/second-brain.service`) does what the plist does, minus `caffeinate`:
+The production server (SUDH-prod) runs it in Docker instead, with ffmpeg and whisper.cpp
+baked into the image: `Dockerfile`, `deploy/compose.sudh-prod.yml`, and the runbook in
+`DEPLOY.md`.
+
+On another server without Docker the code and `.env` are the same; only the runner differs.
+A systemd unit (`/etc/systemd/system/second-brain.service`) does what the plist does, minus
+`caffeinate`:
 
 ```
 [Service]
