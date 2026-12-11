@@ -1,0 +1,8 @@
+# Only pyproject.toml, README.md, migrations/ and second_brain/ go into the image.
+*
+!pyproject.toml
+!README.md
+!migrations/
+!second_brain/
+**/__pycache__
+**/*.pyc
