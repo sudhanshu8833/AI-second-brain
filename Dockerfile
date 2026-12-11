@@ -14,6 +14,11 @@ ARG WHISPER_MODEL_SHA1=137c40403d78fd54d454da0f9bd998f78703390c
 # pass --build-arg BUILD_JOBS=4 on a bigger machine. Only the first build compiles: later
 # builds reuse this stage from the build cache.
 ARG BUILD_JOBS=1
+# x86_64 only: the SIMD the binary may use. Every EC2 t3 (and any x86 CPU from the last decade)
+# has the AVX2 family; without it ggml falls back to slow SSE code. For a CPU or emulator
+# without AVX (Rosetta on macOS 14 has none) pass the same flags with =OFF, plus
+# -DGGML_BMI2=OFF.
+ARG WHISPER_X86_FLAGS="-DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"
 ARG TARGETARCH
 
 RUN apt-get update \
@@ -25,12 +30,11 @@ RUN git clone --depth 1 --branch "${WHISPER_TAG}" https://github.com/ggml-org/wh
     && test "$(git rev-parse HEAD)" = "${WHISPER_COMMIT}"
 
 # Static libraries, so whisper-cli is one self-contained file. No -march=native: the image may
-# be built on one machine and run on another. On x86_64 turn on the AVX2 family every EC2 t3
-# (and any x86 CPU from the last decade) has; without it ggml falls back to slow SSE code.
+# be built on one machine and run on another.
 RUN set -eux; \
     cpu_flags=""; \
     if [ "${TARGETARCH:-$(dpkg --print-architecture)}" = "amd64" ]; then \
-        cpu_flags="-DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON"; \
+        cpu_flags="${WHISPER_X86_FLAGS}"; \
     fi; \
     cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF \
         -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF ${cpu_flags}; \

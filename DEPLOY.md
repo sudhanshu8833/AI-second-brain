@@ -42,6 +42,7 @@ on the Mac is lost and the push engine does not repeat a note it already sent to
 free -m                      # available memory
 swapon --show                # a t3.small Ubuntu AMI usually has no swap
 df -h /                      # the first build needs about 2.5 GB free
+grep -m1 -o -w avx2 /proc/cpuinfo   # avx2: whisper-cli is built for it (every t3 has it)
 docker stats --no-stream     # what latency-labs and caddy use now
 ```
 
@@ -120,10 +121,15 @@ running ones:
 ```
 docker compose build second-brain
 docker image ls second-brain                # about 750 MB on disk
-docker compose run --rm --no-deps second-brain sh -c 'ffmpeg -version | head -1; whisper-cli --help 2>&1 | head -2'
+docker compose run --rm --no-deps second-brain sh -c 'ffmpeg -loglevel error -f lavfi \
+  -i anullsrc=r=16000:cl=mono -t 2 -c:a pcm_s16le /tmp/s.wav \
+  && whisper-cli -m "$SB_WHISPER_MODEL" -f /tmp/s.wav -nt -np; echo whisper-rc=$?'
 ```
 
-(`run --rm` starts a throwaway container that runs only that command; it does not poll.)
+That transcribes two seconds of silence on this CPU: expect a stray word or nothing, then
+`whisper-rc=0`. `whisper-rc=132` (illegal instruction) means the CPU lacks AVX2; rebuild with
+the `WHISPER_X86_FLAGS` OFF set described in the Dockerfile. (`run --rm` starts a throwaway
+container that runs only that command; it does not poll.)
 
 ## 4. Cutover: stop the Mac, move the database (Mac, then server)
 
