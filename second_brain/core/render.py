@@ -6,11 +6,13 @@ import html
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 from second_brain.core.model import MOOD_ALLOWS, Energy, Habit, Item, Mood
 from second_brain.core.morning import DayPlan
 from second_brain.core.notes import Note, note_tags
 from second_brain.core.rank import AskFilter, Scored, Slice, explain
+from second_brain.core.remind import SNOOZE_CHOICES, Reminder, fired_text
 from second_brain.core.timeutil import long_day
 
 
@@ -52,6 +54,9 @@ Pick: reply with a number from a list; "more" shows the next 5. Or ask: "30 min,
 Finish: "done 41", "done the dentist thing", or just "done".
   Also "park 38", "drop 22", "defer 17 to next week", "41 is deep, P1",
   and "undo" (your last change, within 10 minutes).
+Remind me: "remind me at 6pm to call mom", or answer anything I bring up with "not now,
+  remind me in 5 hours" ("tonight", "tomorrow morning" work too). The reminder has Done and
+  "again later" buttons; "cancel that" calls one off, /reminders lists what is coming.
 Remember: "remember that the forex licence costs 15 lakh", "note: Raj is the Bhopal broker".
   Each note gets an Undo. Ask later: "what do I know about Raj?", "where was that plot?".
 Share things too: a contact (kept as a person), a location pin (a place), a photo of a card,
@@ -422,6 +427,17 @@ def nudge_buttons(nudge_id: int) -> list[list[Button]]:
             Button("Drop", f"nudge:{nudge_id}:drop"),
         ],
     ]
+
+
+def reminder_buttons(reminder_id: int) -> list[list[Button]]:
+    """Under a fired reminder: done, or again later by one tap."""
+    later = [Button(f"Again {said}", f"rem:{reminder_id}:{key}") for key, said in SNOOZE_CHOICES]
+    return [[Button("Done", f"rem:{reminder_id}:done"), later[0]], later[1:]]
+
+
+def reminder_reply(reminder: Reminder, now: datetime, tz: ZoneInfo) -> Reply:
+    """A reminder at its time, in plain words: code wrote it, no model call."""
+    return Reply(fired_text(reminder, now, tz), reminder_buttons(reminder.id))
 
 
 def nudge_text(item: Item, reason: str) -> str:

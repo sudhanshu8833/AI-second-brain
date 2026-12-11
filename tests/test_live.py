@@ -14,7 +14,7 @@ import os
 import struct
 import zlib
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import pytest
 from anthropic import AsyncAnthropic
@@ -25,7 +25,12 @@ from second_brain.bot.claude import ClaudeParser, ClaudeReader, ClaudeVoice
 from second_brain.bot.dispatch import Dispatcher
 from second_brain.config import DEFAULT_MODEL_CHEAP, DEFAULT_MODEL_DEEP
 from second_brain.core.intake import ForwardIn, PhotoIn, read_context
-from second_brain.core.parse import ParseContext, build_system_prompt, build_user_turn
+from second_brain.core.parse import (
+    ParseContext,
+    RecentLine,
+    build_system_prompt,
+    build_user_turn,
+)
 from second_brain.store.repo import Store
 from tests.conftest import Clock
 
@@ -146,3 +151,20 @@ async def test_live_the_intake_reads_accept_their_schemas(
     purposes = {r[0] for r in store.conn.execute("SELECT purpose FROM spend_ledger")}
     assert purposes == {"vision", "gist"}
     assert budget.spent() < 0.02
+
+
+async def test_live_parse_reads_a_snooze_of_what_it_just_sent(
+    store: Store, client: AsyncAnthropic
+) -> None:
+    """A reply to the bot's own message, hours later: remind, with the thing put off and his
+    time words (code reads the time)."""
+    now = datetime.now(store.tz)
+    parser = ClaudeParser(client, CHEAP, budget=Budget(store, 1.0, clock=Clock(now)))
+    system = build_system_prompt(store.projects(active_only=True), store.buckets(), store.areas())
+    sent = RecentLine("you", now - timedelta(hours=2), "Time for your 10K steps today.")
+    text = "not now, remind me in 5 hours"
+    ctx = ParseContext(now, last_sent=sent)
+    result = await parser.parse(text, system, build_user_turn(text, ctx, "UTC"))
+    assert result.parsed.intent == "remind"
+    assert "5 hours" in (result.parsed.remind_when or "")
+    assert "steps" in (result.parsed.remind_what or "").lower()

@@ -26,6 +26,7 @@ from second_brain.core.model import (
     Status,
 )
 from second_brain.core.push import NudgeKind, NudgeRecord, NudgeResponse, PushKind
+from second_brain.core.remind import Reminder, ReminderStatus
 from second_brain.core.restdays import month_key, roll_rest_days
 from second_brain.core.timeutil import from_db, iso_week, local_date, to_db
 from second_brain.store.notes import Notes
@@ -1022,6 +1023,99 @@ class Store:
             (first.isoformat(), last.isoformat()),
         )
         return [_row_to_item(r) for r in rows]
+
+    # -- reminders he asked for ---------------------------------------------------------
+
+    def add_reminder(
+        self,
+        subject: str,
+        due_at: datetime,
+        now: datetime,
+        *,
+        said: str | None = None,
+        source_message_id: int | None = None,
+        parent_id: int | None = None,
+    ) -> Reminder:
+        """Keep one reminder. A `parent_id` (the reminder it snoozes) ends that one as snoozed."""
+        with self.tx():
+            if parent_id is not None:
+                self.close_reminder(parent_id, "snoozed", now)
+            cur = self.conn.execute(
+                "INSERT INTO reminders (subject, due_at, created_at, said, source_message_id,"
+                " parent_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (subject, to_db(due_at), to_db(now), said, source_message_id, parent_id),
+            )
+        reminder = self.reminder(int(cur.lastrowid or 0))
+        assert reminder is not None
+        return reminder
+
+    def reminder(self, reminder_id: int) -> Reminder | None:
+        row = self.conn.execute("SELECT * FROM reminders WHERE id = ?", (reminder_id,)).fetchone()
+        return _row_to_reminder(row) if row else None
+
+    def due_reminders(self, now: datetime) -> list[Reminder]:
+        """Pending reminders whose time has come, oldest due first."""
+        rows = self.conn.execute(
+            "SELECT * FROM reminders WHERE status = 'pending' AND due_at <= ? ORDER BY due_at, id",
+            (to_db(now),),
+        )
+        return [_row_to_reminder(r) for r in rows]
+
+    def pending_reminders(self) -> list[Reminder]:
+        """Reminders still to fire, soonest first."""
+        rows = self.conn.execute(
+            "SELECT * FROM reminders WHERE status = 'pending' ORDER BY due_at, id"
+        )
+        return [_row_to_reminder(r) for r in rows]
+
+    def fired_reminders(self, since: datetime) -> list[Reminder]:
+        """Reminders sent since `since` and not answered yet, the latest first."""
+        rows = self.conn.execute(
+            "SELECT * FROM reminders WHERE status = 'fired' AND fired_at >= ?"
+            " ORDER BY fired_at DESC, id DESC",
+            (to_db(since),),
+        )
+        return [_row_to_reminder(r) for r in rows]
+
+    def mark_reminder_fired(self, reminder_id: int, now: datetime) -> None:
+        self.conn.execute(
+            "UPDATE reminders SET status = 'fired', fired_at = ?"
+            " WHERE id = ? AND status = 'pending'",
+            (to_db(now), reminder_id),
+        )
+
+    def close_reminder(self, reminder_id: int, status: ReminderStatus, now: datetime) -> bool:
+        """End a pending or fired reminder; False when it had ended already."""
+        cur = self.conn.execute(
+            "UPDATE reminders SET status = ?, closed_at = ? WHERE id = ?"
+            " AND status IN ('pending', 'fired')",
+            (status, to_db(now), reminder_id),
+        )
+        return cur.rowcount > 0
+
+    def last_outbound(self, since: datetime) -> StoredMessage | None:
+        """The last message the bot sent, if it sent one since `since`."""
+        row = self.conn.execute(
+            "SELECT id, direction, at, text FROM messages WHERE direction = 'out' AND at >= ?"
+            " ORDER BY id DESC LIMIT 1",
+            (to_db(since),),
+        ).fetchone()
+        if row is None:
+            return None
+        return StoredMessage(int(row["id"]), row["direction"], from_db(row["at"]), row["text"])
+
+
+def _row_to_reminder(row: sqlite3.Row) -> Reminder:
+    return Reminder(
+        id=int(row["id"]),
+        subject=row["subject"],
+        due_at=from_db(row["due_at"]),
+        status=cast(ReminderStatus, row["status"]),
+        created_at=from_db(row["created_at"]),
+        said=row["said"],
+        fired_at=_opt_ts(row["fired_at"]),
+        parent_id=row["parent_id"],
+    )
 
 
 def _row_to_nudge(row: sqlite3.Row) -> NudgeRecord:

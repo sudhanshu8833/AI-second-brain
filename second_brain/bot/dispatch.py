@@ -66,6 +66,7 @@ from second_brain.core.parse import (
     ParseContext,
     ParsedMessage,
     Parser,
+    RecentLine,
     SliceLine,
     TaskSpec,
     build_system_prompt,
@@ -74,6 +75,20 @@ from second_brain.core.parse import (
 from second_brain.core.profile import render_profile
 from second_brain.core.push import SNOOZE_DAYS, NudgeResponse, PushPolicy
 from second_brain.core.rank import AskFilter, compose_slice
+from second_brain.core.remind import (
+    ASK_WHEN,
+    SNOOZE_CHOICES,
+    Reminder,
+    ReminderStatus,
+    Unclear,
+    When,
+    clean_subject,
+    resolve_when,
+    set_text,
+    strip_when,
+    time_only,
+    when_text,
+)
 from second_brain.core.render import (
     CHITCHAT_TEXT,
     HELP_TEXT,
@@ -146,11 +161,29 @@ EVENING_WORDS: dict[str, str] = {
     "meh": "Meh, logged. Tomorrow is a fresh table.",
     "rough": "Rough one, logged. Thanks for telling me; go easy on yourself tonight.",
 }
+# Reminders he asked for. A fired one is still his to answer ("done", "again in an hour") for
+# this long; one he just set is still the one "make it 7 instead" or "cancel that" means for
+# this long; and "when?" waits this long for his answer.
+REMINDER_OPEN_HOURS = 12
+REMINDER_JUST_SET_MINUTES = 30
+REMIND_ASK_MINUTES = 10
+# The parser sees the bot's last message from up to this long ago, so a reply to a nudge or a
+# reminder hours later still knows what it answers.
+LAST_SENT_HOURS = 12
 # Said when the coach cannot speak (the month's budget is spent or the API failed).
 GENTLE_TEXT = (
     "That sounds like a heavy start. Let's go slowly today: water, some daylight, and the "
     "daily basics. One small thing below if you feel up to it, and nothing else has to happen."
 )
+
+
+@dataclass(frozen=True)
+class RemindAsk:
+    """The bot asked "when?" about a reminder; his next message may be just the time."""
+
+    subject: str
+    parent_id: int | None
+    at: datetime
 
 
 @dataclass
@@ -167,11 +200,19 @@ class ChatState:
     # The coach keeps the conversation until this time; each of its turns moves it on.
     coach: Coach | None = None
     coach_until: datetime | None = None
+    remind_ask: RemindAsk | None = None
 
     def live_slice(self, now: datetime) -> list[int]:
         if self.slice_at is None or now - self.slice_at > timedelta(minutes=SLICE_TTL_MINUTES):
             return []
         return self.slice_items
+
+    def take_remind_ask(self, now: datetime) -> RemindAsk | None:
+        """The open "when?" question, if it is still fresh; asked once, so it is cleared."""
+        ask, self.remind_ask = self.remind_ask, None
+        if ask is None or now - ask.at > timedelta(minutes=REMIND_ASK_MINUTES):
+            return None
+        return ask
 
     def coaching(self, now: datetime) -> Coach | None:
         if self.coach is None or self.coach_until is None or now > self.coach_until:
@@ -259,6 +300,45 @@ def _title_words(text: str) -> set[str]:
     }
 
 
+def _same_thing(a: str, b: str) -> bool:
+    """Two short phrases name the same thing: one holds the other, or every word of one is in
+    the other ("the steps" and "do 10K steps"; not "call mom" and "call raj")."""
+    x, y = a.lower().strip(), b.lower().strip()
+    if not x or not y:
+        return False
+    if x in y or y in x:
+        return True
+    wx, wy = _title_words(x), _title_words(y)
+    return bool(wx and wy and (wx <= wy or wy <= wx))
+
+
+# "remind me to call mom" -> "call mom" once the time words are out.
+_REMIND_LEAD = re.compile(
+    r"^\s*(?:(?:hey|ok(?:ay)?|please|pls|not\s+now|later|no)[\s,]+)*"
+    r"(?:remind\s+me|ping\s+me|ask\s+me\s+again|snooze(?:\s+it|\s+that)?)"
+    r"(?:\s+again)?(?:\s+(?:to|about|that))?\b",
+    re.I,
+)
+
+
+_REMIND_TO = re.compile(r"\bremind\s+me\s+(?:to|about)\s+(.+)$", re.I | re.S)
+
+
+def _unprompted(text: str) -> str:
+    """The subject left in a message once "remind me" and the time words are taken out."""
+    return _REMIND_LEAD.sub("", text).strip(" ,.;:-")
+
+
+def _ask_when_text(subject: str, said: str, reason: str) -> str:
+    if said and reason != "no time given":
+        return f'I couldn\'t pin down "{said}" ({reason}). {ASK_WHEN}\n(About: {subject})'
+    return f"{ASK_WHEN}\n(About: {subject})"
+
+
+def _reminder_line(reminder: Reminder, now: datetime, tz: ZoneInfo) -> str:
+    return f"{when_text(reminder.due_at, now, tz)}: {reminder.subject}"
+
+
 def _markers_by_task(tasks: Sequence[TaskSpec], lines: Sequence[str]) -> list[Markers]:
     """The markers each task was written with: those on the line its title came from.
 
@@ -317,6 +397,12 @@ class Dispatcher:
                 "in", text, now, telegram_message_id, parsed_intent={"intent": "idea"}
             )
             return [self._idea(idea, now, op)]
+        ask = self.state.take_remind_ask(now)
+        if ask is not None:
+            answer = self._when_answer(ask, text, now, telegram_message_id)
+            if answer is not None:
+                return answer
+            self.state.remind_ask = ask  # not just a time: the parse below may still use it
         shortcut = self._shortcut(text, now)
         if shortcut is not None:
             op = self.store.record_message(
@@ -376,7 +462,8 @@ class Dispatcher:
     async def command(
         self, name: str, args_text: str, telegram_message_id: int | None = None
     ) -> list[Reply]:
-        """Slash commands: /help (and /start), /mood, /projects, /today, /settings, /profile."""
+        """Slash commands: /help (and /start), /mood, /projects, /today, /settings, /profile,
+        /reminders."""
         now = self.clock()
         op = self.store.record_message(
             "in", f"/{name} {args_text}".strip(), now, telegram_message_id
@@ -392,6 +479,8 @@ class Dispatcher:
             return [self._dials_reply()]
         if name == "profile":
             return self.profile_command(args_text, now)
+        if name == "reminders":
+            return [self._reminders_list(now)]
         return self.help()
 
     def help(self) -> list[Reply]:
@@ -463,6 +552,7 @@ class Dispatcher:
         """Act on one parsed message. `voiced=False` keeps Claude out entirely (budget spent)."""
         brain = self.brain if voiced else None
         intent = parsed.intent
+        ask = self.state.take_remind_ask(now)
         if parsed.struggle is not None:
             # One point of his feelings series: he said he was low, stuck or overwhelmed.
             self.store.log_struggle(parsed.struggle, text[:280], now, op)
@@ -489,6 +579,9 @@ class Dispatcher:
             return self._with_items(parsed.item_refs, "start", now, op, self._start)
         if intent == "close":
             self._end_coaching()
+            answered = self._reminder_done(parsed, now)
+            if answered is not None:
+                return [answered]
             return self._with_items(parsed.item_refs, "done", now, op, self._close)
         if intent == "park":
             return self._with_items(parsed.item_refs, "park", now, op, self._park)
@@ -514,6 +607,10 @@ class Dispatcher:
             return self.help()
         if intent == "settings":
             return self._settings(parsed, now, op)
+        if intent == "remind":
+            return [self._remind(parsed, text, now, op, ask)]
+        if intent == "unremind":
+            return [self._unremind(parsed, now)]
         if intent == "weekly":
             return [self._weekly(now)]
         if intent in NOT_YET_TEXT:
@@ -540,14 +637,21 @@ class Dispatcher:
         cur_item = self._current_item()
         if cur_item is not None:
             current = SliceLine(0, cur_item.id, cur_item.title)
+        recent = recent_lines(
+            self.store, now - timedelta(minutes=PARSE_RECENT_MINUTES), PARSE_RECENT_LIMIT
+        )
+        last_sent = None
+        if not any(r.who == "you" for r in recent):
+            sent = self.store.last_outbound(now - timedelta(hours=LAST_SENT_HOURS))
+            if sent is not None:
+                last_sent = RecentLine("you", sent.at, sent.text)
         return ParseContext(
             now=now,
             mood=self.store.current_mood(now),
             last_slice=lines,
             current_item=current,
-            recent=recent_lines(
-                self.store, now - timedelta(minutes=PARSE_RECENT_MINUTES), PARSE_RECENT_LIMIT
-            ),
+            recent=recent,
+            last_sent=last_sent,
         )
 
     # -- notes and recall ---------------------------------------------------------------
@@ -633,6 +737,210 @@ class Dispatcher:
             note = f"\n{PLAIN_BUDGET_NOTE}" if said.budget else ""
             return [Reply(plain + note)]
         return [voiced_reply(said.text, plain if notes or items else None)]
+
+    # -- reminders he asks for -------------------------------------------------------------
+    #
+    # The parse names the intent, what to remind him of and his time words; from there code
+    # owns it: the time is read in code (core.remind), the reminder is kept in the store, the
+    # push tick sends it when due, and snoozes, cancels and "done" are code too. No model call
+    # past the one parse, and none at all for a bare time answering "when?".
+
+    def _remind(
+        self, parsed: ParsedMessage, text: str, now: datetime, op: int, ask: RemindAsk | None
+    ) -> Reply:
+        """Set a reminder, or put one off again. A time code cannot pin down is asked about."""
+        tz = self.store.tz
+        said = parsed.remind_when or ""
+        subject = clean_subject(parsed.remind_what or "")
+        when: When | Unclear = Unclear("no time given")
+        if said:
+            when = resolve_when(said, now, tz)
+        else:
+            # No time words from the reading (or no reading: the budget is spent): code reads
+            # the whole message, and what is left once "remind me" and the time are out is
+            # the subject ("remind me to call mom at 6" -> "call mom").
+            when = resolve_when(text, now, tz)
+            if isinstance(when, When) and not subject:
+                subject = clean_subject(_unprompted(strip_when(text, when)))
+            elif not subject:
+                named = _REMIND_TO.search(text)
+                subject = clean_subject(named.group(1)) if named else ""
+        parent_id: int | None = None
+        live = self._live_reminder(now)
+        if live is not None and (not subject or _same_thing(subject, live.subject)):
+            subject, parent_id = live.subject, live.id
+        if not subject and ask is not None:
+            subject, parent_id = ask.subject, ask.parent_id
+        if not subject:
+            subject = self._last_sent_subject(now)
+        if not subject:
+            return Reply(
+                'What should I remind you about? Say it with the time, like "remind me at 6pm '
+                'to call mom".'
+            )
+        if isinstance(when, Unclear):
+            self.state.remind_ask = RemindAsk(subject, parent_id, now)
+            return Reply(_ask_when_text(subject, said, when.reason))
+        return self._schedule(subject, when, said or text, now, op, parent_id)
+
+    def _schedule(
+        self,
+        subject: str,
+        when: When,
+        said: str,
+        now: datetime,
+        op: int | None,
+        parent_id: int | None,
+    ) -> Reply:
+        reminder = self.store.add_reminder(
+            subject,
+            when.at,
+            now,
+            said=said[:120],
+            source_message_id=op or None,
+            parent_id=parent_id,
+        )
+        return Reply(
+            set_text(subject, reminder.due_at, now, self.store.tz),
+            [[Button("Cancel", f"rem:{reminder.id}:cancel")]],
+        )
+
+    def _when_answer(
+        self, ask: RemindAsk, text: str, now: datetime, telegram_message_id: int | None
+    ) -> list[Reply] | None:
+        """His answer to "when?" that is only a time ("6pm", "in 2 hours"): set it, no model."""
+        when = resolve_when(text, now, self.store.tz)
+        if not isinstance(when, When) or not time_only(text, when):
+            return None
+        op = self.store.record_message(
+            "in",
+            text,
+            now,
+            telegram_message_id,
+            parsed_intent={"intent": "remind", "remind_what": ask.subject, "remind_when": text},
+        )
+        return [self._schedule(ask.subject, when, text, now, op, ask.parent_id)]
+
+    def _live_reminder(self, now: datetime) -> Reminder | None:
+        """The reminder he is most likely talking about: one that fired and is unanswered, or
+        one he set a moment ago; the more recent of the two."""
+        fired = self.store.fired_reminders(now - timedelta(hours=REMINDER_OPEN_HOURS))
+        just_set = [
+            r
+            for r in self.store.pending_reminders()
+            if now - r.created_at <= timedelta(minutes=REMINDER_JUST_SET_MINUTES)
+        ]
+        candidates: list[tuple[datetime, int, Reminder]] = [
+            (r.fired_at or r.due_at, r.id, r) for r in fired[:1]
+        ]
+        candidates += [(r.created_at, r.id, r) for r in just_set]
+        if not candidates:
+            return None
+        return max(candidates, key=lambda c: (c[0], c[1]))[2]
+
+    def _last_sent_subject(self, now: datetime) -> str:
+        """What he is putting off when neither he nor the reading named it: the first line of
+        the bot's last message."""
+        sent = self.store.last_outbound(now - timedelta(hours=LAST_SENT_HOURS))
+        if sent is None:
+            return ""
+        first = next((ln for ln in sent.text.splitlines() if ln.strip()), "")
+        return clean_subject(first)
+
+    def _unremind(self, parsed: ParsedMessage, now: datetime) -> Reply:
+        """Call off a reminder: the one he names, else the one he is talking about, else the
+        only one; with several and nothing to tell them apart, ask which."""
+        what = clean_subject(parsed.remind_what or "")
+        pending = self.store.pending_reminders()
+        fired = self.store.fired_reminders(now - timedelta(hours=REMINDER_OPEN_HOURS))
+        target: Reminder | None = None
+        if what:
+            named = [r for r in [*pending, *fired] if _same_thing(what, r.subject)]
+            if len(named) == 1:
+                target = named[0]
+            elif len(named) > 1:
+                return self._which_reminder(named, now)
+        if target is None:
+            target = self._live_reminder(now)
+        if target is None and len(pending) == 1:
+            target = pending[0]
+        if target is None and pending:
+            return self._which_reminder(pending, now)
+        if target is None:
+            return Reply("No reminders are pending, so nothing changed.")
+        return self._end_reminder(target, "cancel", now)
+
+    def _which_reminder(self, reminders: list[Reminder], now: datetime) -> Reply:
+        rows = [
+            [Button(f"{_reminder_line(r, now, self.store.tz)}"[:60], f"rem:{r.id}:cancel")]
+            for r in reminders[:6]
+        ]
+        return Reply("Which reminder should I cancel?", rows)
+
+    def _end_reminder(self, reminder: Reminder, action: str, now: datetime) -> Reply:
+        """Done (he did it) or cancelled (he called it off)."""
+        if action == "done":
+            if not self.store.close_reminder(reminder.id, "done", now):
+                return Reply(f"That reminder is settled already: {reminder.subject}")
+            return Reply(f"✓ Done: {reminder.subject}")
+        status: ReminderStatus = "done" if reminder.status == "fired" else "cancelled"
+        if not self.store.close_reminder(reminder.id, status, now):
+            return Reply(f"That reminder is settled already: {reminder.subject}")
+        if reminder.status == "fired":
+            return Reply(f"Okay, letting it go: {reminder.subject}")
+        due = when_text(reminder.due_at, now, self.store.tz)
+        return Reply(f"Cancelled. I won't remind you {due}: {reminder.subject}")
+
+    def _reminder_done(self, parsed: ParsedMessage, now: datetime) -> Reply | None:
+        """ "done" with no item named, after a reminder fired, answers the reminder. With an
+        item in progress, only right after the reminder and only if the item is older."""
+        if parsed.item_refs:
+            return None
+        fired = self.store.fired_reminders(now - timedelta(hours=REMINDER_OPEN_HOURS))
+        if not fired:
+            return None
+        latest = fired[0]
+        current = self._current_item()
+        if current is not None:
+            # An item is in progress too: the reminder wins only when it just went out and he
+            # did not start the item after it.
+            fired_at = latest.fired_at or latest.due_at
+            started = current.started_at
+            if now - fired_at > timedelta(minutes=REMINDER_JUST_SET_MINUTES) or (
+                started is not None and started > fired_at
+            ):
+                return None
+        return self._end_reminder(latest, "done", now)
+
+    def _reminder_tap(self, reminder_id: int, action: str, now: datetime) -> Reply:
+        """Done, Cancel or "Again in ..." under a reminder."""
+        reminder = self.store.reminder(reminder_id)
+        if reminder is None:
+            return Reply("That reminder no longer exists.")
+        if action in ("done", "cancel"):
+            return self._end_reminder(reminder, action, now)
+        said = dict(SNOOZE_CHOICES).get(action)
+        if said is None:
+            raise ValueError(action)
+        if reminder.status not in ("pending", "fired"):
+            return Reply(f"That reminder is settled already: {reminder.subject}")
+        when = resolve_when(said, now, self.store.tz)
+        assert isinstance(when, When), said
+        return self._schedule(reminder.subject, when, said, now, None, reminder.id)
+
+    def _reminders_list(self, now: datetime) -> Reply:
+        """/reminders: what is still to come, each with a Cancel."""
+        pending = self.store.pending_reminders()
+        if not pending:
+            return Reply(
+                'No reminders pending. Ask any time: "remind me in 2 hours to stretch", or '
+                '"not now, remind me tonight" after I bring something up.'
+            )
+        tz = self.store.tz
+        lines = ["Reminders still to come:"]
+        lines.extend(f"- {_reminder_line(r, now, tz)}" for r in pending)
+        rows = [[Button(f"Cancel: {r.subject}"[:60], f"rem:{r.id}:cancel")] for r in pending[:6]]
+        return Reply("\n".join(lines), rows)
 
     # -- the dials, the profile and the week ----------------------------------------------
 
@@ -1540,6 +1848,8 @@ class Dispatcher:
             return [self._idea_to_task(int(args[0]), now, op)]
         if verb == "dial":
             return [self._dial_tap(args, now)]
+        if verb == "rem":
+            return [self._reminder_tap(int(args[0]), args[1], now)]
 
         item = self.store.get_item(int(args[0]))
         if item is None:

@@ -7,6 +7,9 @@ model call) when this week has none yet.
 The push engine ticks every minute (and once right after start). Each tick asks the policy
 what may go out now, so a morning missed while the machine slept goes out on the first tick
 after it wakes (until noon), and a restart never sends anything twice.
+
+Reminders he asked for ("remind me in 5 hours") have their own tick every minute, on even when
+writing first is switched off: they are his requests, not unasked messages.
 """
 
 from __future__ import annotations
@@ -28,6 +31,7 @@ log = logging.getLogger(__name__)
 ROLL_AT = time(0, 1)
 PUSH_EVERY_S = 60.0
 PUSH_FIRST_S = 10.0
+REMIND_FIRST_S = 5.0
 
 
 def roll_rest_days(dispatcher: Dispatcher, now: datetime | None = None) -> None:
@@ -57,6 +61,19 @@ def register_jobs(
     app.job_queue.run_once(roll, 0, name="rest-days-at-start")
     if pusher is None or chat_id is None:
         return
+
+    async def remind(context: ContextTypes.DEFAULT_TYPE) -> None:
+        async def send(replies: list[Reply]) -> None:
+            await send_replies(context, chat_id, replies, dispatcher)
+
+        try:
+            await pusher.remind(send)
+        except Exception:
+            log.exception("reminder tick failed")
+
+    app.job_queue.run_repeating(
+        remind, interval=PUSH_EVERY_S, first=REMIND_FIRST_S, name="reminders"
+    )
     if not pusher.enabled:
         log.info("push engine is off (SB_PUSH_ENABLED): nothing is sent unasked")
         return

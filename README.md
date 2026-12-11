@@ -60,7 +60,8 @@ second_brain/
 migrations/  numbered SQL; 001 creates the MVP tables, 002 the alive-engine spine, 003 the
              push engine (push_log, nudge_log, evening_words), 004 the memory notes and their
              FTS5 index, 005 the intake log, 006 knowing him (feelings, profiles,
-             profile_pins, weekly_reviews, and the review kind in push_log). Applied versions
+             profile_pins, weekly_reviews, and the review kind in push_log), 007 the
+             reminders he asks for. Applied versions
              are kept in schema_migrations, so a lower number merged later still runs.
 launchd/     com.sid.second-brain.plist for the Mac
 tests/       pytest, with recorded Claude fixtures in tests/fixtures/
@@ -272,6 +273,27 @@ well-being where an hourly trickle did not (Fitz et al. 2019), and Duolingo's re
 one conditional message a day with templates demoted when ignored. The three a day cost about
 $0.002 together on Haiku, well under $0.10 a month.
 
+## Remind me later
+
+"Remind me at 6 to call mom", or, answering anything it brought up (a nudge, a habit, a
+reminder), "not now, remind me in 5 hours". The one cheap parse every message already gets
+names the intent (`remind`, `unremind`), what to remind him of, and his time words; from there
+code owns it, with no further model call. `core/remind.py` reads the time in `SB_TZ`: delays
+("in 30 mins", "in an hour and a half", "2 days later"), clock times ("at 6pm", "18:30", a bare
+"at 6" is the first 6 still ahead), parts of the day (morning 09:00, evening 18:00, tonight
+21:00) and days ("tomorrow morning", "monday", "next friday at 4pm"). Words it cannot pin down
+("later", "in a bit", a time today already past) are never guessed: it asks when, and a bare
+time sent back ("6pm") is read in code without a model call.
+
+The reminder is kept in `reminders` (migration 007), so a restart loses nothing, and a reminder
+tick every minute sends it at its time, in code's words: "Earlier you asked me to remind you:
+do 10K steps", with Done and "again in 1 hour / 3 hours / tomorrow morning" buttons. It is his
+own request, so it goes out in quiet hours, on a rest day, past the daily cap and with
+`SB_PUSH_ENABLED=0`, and it does not count toward the cap. One missed while the machine slept
+goes out on the next tick, saying it is late. "Remind me again in an hour" on a reminder snoozes
+it (the new one points back at it, keeping what was put off), "done" right after it marks it
+done, "cancel that" calls one off, and /reminders lists what is coming.
+
 ## Pushing a to-do in from another project
 
 Another process on the same machine (or server) files a to-do with the inbound entrypoint.
@@ -424,6 +446,8 @@ Next for the brain: specialist and area coaches beside the easing one (a physiqu
 Self & lifestyle, a career coach for Income engines; `core/coaches.py` is where they plug
 in), PDFs and other files, and ideas and notes that resurface on their date (the date is
 stored, nothing brings them back yet; the Sunday review lists the ones due next week).
+
+Reminders are one-off: repeating ones ("every day at 7") and calendar events are not built.
 
 Later slices: weekly load (Monday prompt, carryover), setting next week by taps from the
 review, buckets view, backups, Goals mirroring.
