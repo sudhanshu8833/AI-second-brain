@@ -3,8 +3,8 @@
 Every message is classified before anything is filed: one or more tasks to file (`dump`), one
 or more things to remember (`note`), a question about what he told it before (`recall`), a
 question or command about the table (`ask`, `start`, `undo`, `retract`, ...), a change to how
-and when the bot writes first (`settings`), or the captain simply talking (`talk`). Talk is
-answered, never filed.
+and when the bot writes first (`settings`), a reminder at a later time or a reminder put off
+(`remind`, `unremind`), or the captain simply talking (`talk`). Talk is answered, never filed.
 
 This module only defines the schema and builds the prompt. The Claude call and the recorded
 fixtures live in `second_brain.bot.claude`, behind the `Parser` protocol.
@@ -48,6 +48,8 @@ Intent = Literal[
     "note",
     "recall",
     "settings",
+    "remind",
+    "unremind",
     "undo",
     "retract",
     "help",
@@ -139,6 +141,9 @@ class ParsedMessage(BaseModel):
     defer_to: date | None = None
     # assign
     assign_item_refs: list[ItemRef] = Field(default_factory=list)
+    # remind / unremind: what to remind him of, and when, both in his words; code reads the time
+    remind_what: str | None = None
+    remind_when: str | None = None
 
 
 # -- the wire schema -----------------------------------------------------------------------
@@ -243,6 +248,8 @@ class WireMessage(BaseModel):
     edits: list[WireEdit]
     defer_to: str
     assign_item_refs: list[WireItemRef]
+    remind_what: str
+    remind_when: str
 
     def to_parsed(self) -> ParsedMessage:
         """Map the sentinels to None and drop values the schema could not constrain.
@@ -255,6 +262,7 @@ class WireMessage(BaseModel):
         intent: Intent = self.intent
         if (intent == "dump" and not tasks) or (intent == "note" and not notes):
             intent = "talk"
+        reminding = intent in ("remind", "unremind")
         return ParsedMessage(
             intent=intent,
             tasks=tasks if intent == "dump" else [],
@@ -276,6 +284,8 @@ class WireMessage(BaseModel):
             edits=[EditPair(field=e.field, value=e.value) for e in self.edits],
             defer_to=_date(self.defer_to),
             assign_item_refs=[ItemRef(kind=r.kind, value=r.value) for r in self.assign_item_refs],
+            remind_what=_text(" ".join(self.remind_what.split())) if reminding else None,
+            remind_when=_text(" ".join(self.remind_when.split())) if reminding else None,
         )
 
 
@@ -330,6 +340,9 @@ class ParseContext:
     last_slice: Sequence[SliceLine] = field(default_factory=tuple)
     current_item: SliceLine | None = None
     recent: Sequence[RecentLine] = field(default_factory=tuple)
+    # What the bot last sent him, when it is older than `recent` reaches: a reply hours later
+    # ("not now, remind me tonight") still knows what it answers.
+    last_sent: RecentLine | None = None
 
 
 @dataclass(frozen=True)
@@ -392,6 +405,17 @@ _INTENTS = """\
   review (the Sunday review on or off), daily_cap (most unasked messages a day). value is his
   value: a time ("07:30", "21:30"), a window ("23:00-07:00"), "on" or "off", a number, or
   "default" to go back to the usual. settings is [] when he only asks what they are.
+- remind: he wants to be reminded of something at a later moment, or puts off something you
+  reminded him of or brought up: "remind me in 5 hours", "not now, remind me tonight", "snooze
+  30 min", "later, at 6pm", "ask me again tomorrow morning", "remind me at 6 to call mom",
+  "remind me again in an hour". remind_when: his time words, as he said them ("in 5 hours",
+  "tonight", "at 6", "tomorrow morning", "later"); "" when he gives none. remind_what: the
+  thing to remind him of, a short phrase in his words ("do 10K steps", "call mom"). When he
+  puts off something you sent him (a nudge, a habit, a reminder), it is the thing that message
+  was about, from the recent conversation; "" when you cannot tell.
+- unremind: he cancels a reminder or says he no longer needs one: "cancel that reminder",
+  "don't remind me", "no need to remind me about the call", "cancel the 6pm one".
+  remind_what: words naming which reminder, else "".
 - weekly, assign, edit: weekly report ("how was my week?"); naming this week's items; changing
   an item's fields by text ("41 is deep not admin").
 
@@ -401,6 +425,11 @@ to your question or a reaction to your last message is talk, not a new task. Tha
 answer names something on his plate: asked what is weighing on him, "the proposal mostly, it's
 due friday and I haven't started" is talk. When you invited him to send tasks, what he sends is a
 dump, and a new thing he asks you to note ("oh and remind me to call mom") is a dump anywhere.
+
+Task or reminder: a thing to do with a moment to be reminded at, a delay or a time of day ("remind
+me at 6 to call mom", "remind me tomorrow morning to pay rent", "ping me in 2 hours about the
+draft"), is remind. With no moment ("remind me to call mom") or only a deadline ("remind me to
+renew the passport before friday") it is a dump. "done" or "did it" after a reminder is close.
 
 Task or note: something to do ("remember to call mom", "remind me to renew the passport") is a
 dump; something to know ("remember that mom's flight lands at 6", "Raj's number is with
@@ -448,8 +477,9 @@ energy") is a light mood_energy, not a struggle. Otherwise "".
 
 Output: fill every field. A field that does not apply is "" (text), 0 (numbers) or [] (lists);
 tasks is [] unless the intent is dump; notes is [] unless the intent is note; query is ""
-unless the intent is recall; settings is [] unless the intent is settings; confidence is 1
-when it does not apply.
+unless the intent is recall; settings is [] unless the intent is settings; remind_what and
+remind_when are "" unless the intent is remind or unremind; confidence is 1 when it does not
+apply.
 
 Item references: "#41" or a bare number larger than the last list is an id; a number that
 matches the last list shown is a list_number; words are a title; "that"/"it" is that.
@@ -526,6 +556,10 @@ def build_user_turn(text: str, ctx: ParseContext, tz_name: str) -> str:
     if ctx.last_slice:
         lines.append("last list shown:")
         lines.extend(f"  {s.number}. #{s.item_id} {s.title}" for s in ctx.last_slice)
+    if ctx.last_sent is not None:
+        sent_at = ctx.last_sent.at.astimezone(ZoneInfo(tz_name))
+        said = json.dumps(clip(ctx.last_sent.text, RECENT_CHARS), ensure_ascii=False)
+        lines.append(f"your last message to him, at {sent_at:%H:%M}: {said}")
     if ctx.recent:
         lines.append("recent conversation, oldest first (you = the second brain):")
         lines.extend(

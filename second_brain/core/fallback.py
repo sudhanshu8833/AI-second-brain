@@ -1,8 +1,9 @@
 """Reading a message with no Claude call, for when the month's budget is spent.
 
 Deliberately small: item verbs with a number, undo, help, an ask, a plainly worded note
-("remember that ...") or recall ("what do I know about ..."), and otherwise a dump to the inbox
-with the explicit markers applied. Nothing is lost; the captain can refile later.
+("remember that ...") or recall ("what do I know about ..."), a reminder ("remind me in 2 hours",
+"snooze 30 min"; code reads the time), and otherwise a dump to the inbox with the explicit
+markers applied. Nothing is lost; the captain can refile later.
 """
 
 from __future__ import annotations
@@ -41,6 +42,18 @@ _RECALL = re.compile(
 )
 
 
+# "remind me in 2 hours", "not now, remind me tonight", "snooze 30 min", "cancel that reminder".
+_REMIND = re.compile(
+    r"^\s*(?:(?:ok(?:ay)?|not\s+now|later|no)[\s,.]+)*"
+    r"(?:remind\s+me|ping\s+me|ask\s+me\s+again|snooze)\b(?P<rest>.*)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_UNREMIND = re.compile(
+    r"^\s*(?:cancel|stop|forget)\s+(?:that|the|this|my)?\s*reminder\b|^\s*don'?t\s+remind\s+me\b",
+    re.IGNORECASE,
+)
+
+
 def fallback_parse(text: str) -> ParsedMessage:
     stripped = text.strip()
     lowered = stripped.lower()
@@ -56,6 +69,12 @@ def fallback_parse(text: str) -> ParsedMessage:
         return ParsedMessage(intent="undo")
     if lowered in ("help", "how does this work", "?"):
         return ParsedMessage(intent="help")
+    if _UNREMIND.match(stripped):
+        return ParsedMessage(intent="unremind")
+    remind = _REMIND.match(stripped)
+    if remind:
+        # The time words and the subject are left for code to read from the message.
+        return ParsedMessage(intent="remind")
     note = _NOTE.match(stripped)
     if note:
         return ParsedMessage(

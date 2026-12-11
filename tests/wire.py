@@ -53,6 +53,8 @@ def wire(**overrides: Any) -> WireMessage:
         "edits": [],
         "defer_to": "",
         "assign_item_refs": [],
+        "remind_what": "",
+        "remind_when": "",
     }
     fields.update(overrides)
     return WireMessage(**fields)

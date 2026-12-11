@@ -32,6 +32,7 @@ from second_brain.core.render import (
     evening_text,
     nudge_buttons,
     nudge_text,
+    reminder_reply,
     voiced_reply,
 )
 from second_brain.core.review import facts_lines, review_text, review_week
@@ -88,6 +89,29 @@ class Pusher:
                 log.info("push: sent the %s (%s)", kind, decision.reason)
                 sent.append(kind)
         return sent
+
+    async def remind(self, send: Send) -> list[int]:
+        """Send every reminder he asked for whose time has come; return their ids.
+
+        A reminder is his own request for a message at that time, so none of the limits on
+        unasked messages hold it back: it goes out in quiet hours, on a rest day, past the daily
+        cap, and with writing first switched off, and it does not count toward the cap. Code
+        writes it, so it costs no model call. One missed while the machine slept goes out on
+        the first tick after, saying it is late. Marked sent only once the send worked, so a
+        failed send is tried again on the next tick.
+        """
+        now = self.dispatcher.clock()
+        fired: list[int] = []
+        for reminder in self.store.due_reminders(now):
+            try:
+                await send([reminder_reply(reminder, now, self.store.tz)])
+            except Exception:
+                log.exception("reminder: sending #%d failed", reminder.id)
+                continue
+            self.store.mark_reminder_fired(reminder.id, now)
+            log.info("reminder: sent #%d (%s)", reminder.id, reminder.subject)
+            fired.append(reminder.id)
+        return fired
 
     async def _push(self, kind: PushKind, now: datetime, send: Send) -> bool:
         """Compose and send one kind; False when there was nothing to send or the send failed."""
